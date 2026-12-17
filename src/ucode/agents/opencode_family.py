@@ -25,7 +25,7 @@ from ucode.config_io import (
 )
 from ucode.constants import AI_GATEWAY_REQUEST_TAGS_HEADER
 from ucode.custom_oauth import state_cli_profile
-from ucode.databricks import bare_model_name, build_auth_token_argv
+from ucode.databricks import bare_model_name, build_auth_token_argv, is_oss_family_model
 from ucode.state import mark_tool_managed
 from ucode.workspace import workspace_headers
 
@@ -288,11 +288,12 @@ def discovered_models(
     """Return `opencode_models` built from the discovered family lists, without empty buckets.
 
     The buckets follow `default_model`'s order, since `ug status` shows the first model listed
-    as the default."""
+    as the default. The OSS bucket keeps only the families validated for every agent, not the
+    other MLflow chat models Pi lists."""
     buckets = {
         "anthropic": list(claude.values()),
         "gemini": gemini,
-        "oss": oss,
+        "oss": [model for model in oss if is_oss_family_model(model)],
         "openai": openai_models(codex),
     }
     return {bucket: models for bucket, models in buckets.items() if models}

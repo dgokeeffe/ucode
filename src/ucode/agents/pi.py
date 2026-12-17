@@ -64,6 +64,8 @@ from ucode.databricks import (
     gemini_model_token_limits,
     get_databricks_token,
     gpt_model_token_limits,
+    is_gpt_oss_model,
+    is_mlflow_chat_model_name,
     oss_model_token_limits,
 )
 from ucode.os_compatibility import subprocess_cross_os
@@ -156,19 +158,15 @@ _IMAGE_INPUT_LIMITS: dict[str, object] = {
 }
 
 
-def _is_gpt_oss(model_id: str) -> bool:
-    return canonical_model_name(model_id).startswith("gpt-oss")
-
-
 def _serves_codex_model(model_id: str) -> bool:
     # gpt-oss shares the GPT bucket by name, but its model service declares only the MLflow
     # route, so Pi serves it from `databricks-mlflow` instead of the Responses provider.
-    return not _is_gpt_oss(model_id)
+    return not is_gpt_oss_model(model_id)
 
 
 def _mlflow_models(oss_models: list[str], codex_models: list[str]) -> list[str]:
     """The `databricks-mlflow` models: discovered OSS models, then gpt-oss from the GPT bucket."""
-    return list(dict.fromkeys([*oss_models, *(m for m in codex_models if _is_gpt_oss(m))]))
+    return list(dict.fromkeys([*oss_models, *(m for m in codex_models if is_gpt_oss_model(m))]))
 
 
 def _servable_families(
@@ -184,6 +182,20 @@ def _servable_families(
         [m for m in codex_models if _serves_codex_model(m)],
         list(gemini_models),
         _mlflow_models(oss_models, codex_models),
+    )
+
+
+def _claude_ids(claude_models: dict[str, str], claude_model_ids: list[str] | None) -> list[str]:
+    """The Claude ids Pi lists: the family models plus every other version Pi serves."""
+    return sorted(
+        {
+            *claude_models.values(),
+            *(
+                m
+                for m in claude_model_ids or []
+                if classify_model_family(m) in ANTHROPIC_FAMILIES and _serves_claude_model(m)
+            ),
+        }
     )
 
 
@@ -316,7 +328,14 @@ def _gpt_takes_images_without_reasoning(name: str) -> bool:
     ) and _GPT_NON_VISION_SEGMENTS.isdisjoint(name.split("-"))
 
 
+# Grok always reasons and accepts only low, medium, high and xhigh: the gateway rejects `none`,
+# `minimal` and `max` with HTTP 400 on both models. Its model services list no image input.
+_GROK_THINKING_LEVEL_MAP: ThinkingLevelMap = {"off": None, "minimal": None, "xhigh": "xhigh"}
+_GROK_REASONING_MODELS = ("grok-4-6", "grok-4-7")
+
+
 def _gpt_model_entry(model_id: str) -> dict:
+    """An entry for a model on the Responses provider: GPT, or another model such as Grok."""
     limits = gpt_model_token_limits(model_id)
     entry: dict = {
         "id": model_id,
@@ -324,6 +343,9 @@ def _gpt_model_entry(model_id: str) -> dict:
         "maxTokens": limits["output"],
     }
     name = canonical_model_name(model_id)
+    if name in _GROK_REASONING_MODELS:
+        entry.update(reasoning=True, thinkingLevelMap=dict(_GROK_THINKING_LEVEL_MAP))
+        return entry
     level_map = _gpt_thinking_level_map(name)
     if level_map is not None:
         entry.update(reasoning=True, thinkingLevelMap=level_map)
@@ -411,6 +433,15 @@ _OSS_THINKING_LEVEL_MAPS: dict[str, ThinkingLevelMap] = {
     # Always reasons at low/medium/high; `none` is treated as unset.
     "gpt-oss-120b": {"off": None, "minimal": None},
     "gpt-oss-20b": {"off": None, "minimal": None},
+    # Qwen 3.5 reasons unless sent `none`, and the gateway streams its reasoning as content parts
+    # that Pi's chat-completions client can't read (it prints "[object Object]"), so only `off`.
+    "qwen35-122b-a10b": {
+        "off": "none",
+        "minimal": None,
+        "low": None,
+        "medium": None,
+        "high": None,
+    },
 }
 
 
@@ -427,10 +458,8 @@ def _oss_model_entry(model_id: str) -> dict:
     return entry
 
 
-# MLflow chat models reject OpenAI fields Pi sends by default (HTTP 400 "json: unknown field" on
-# gpt-oss, Qwen and Llama): `store`, `max_completion_tokens`, and the `prompt_cache_retention` /
-# `prompt_cache_key` pair Pi adds under PI_CACHE_RETENTION=long. Qwen's chat template also
-# rejects the `developer` role.
+# MLflow chat models reject (HTTP 400) Pi's default `store` and `max_completion_tokens` fields and
+# its PI_CACHE_RETENTION=long cache fields; Qwen also rejects the `developer` role.
 _MLFLOW_COMPAT: dict[str, object] = {
     "supportsStore": False,
     "supportsStrictMode": False,
@@ -442,7 +471,7 @@ _MLFLOW_COMPAT: dict[str, object] = {
 
 def _resolve_model_selector(
     model: str,
-    claude_models: dict[str, str],
+    claude_ids: list[str],
     codex_models: list[str],
     gemini_models: list[str],
     oss_models: list[str],
@@ -454,7 +483,7 @@ def _resolve_model_selector(
     bare = _strip_ug_provider(model)
     if bare is None:
         return model
-    if bare in claude_models.values():
+    if bare in claude_ids:
         return f"databricks-claude/{bare}"
     if bare in codex_models:
         return f"databricks-openai/{bare}"
@@ -473,18 +502,21 @@ def render_overlay(
     codex_models: list[str],
     gemini_models: list[str],
     oss_models: list[str] | None = None,
+    claude_model_ids: list[str] | None = None,
 ) -> tuple[dict, list[list[str]]]:
     """Return (overlay, managed_key_paths) for Pi's private agent config.
 
     ``api_key`` is a pi config value, not necessarily a literal bearer: see
     ``build_pi_api_key`` for the `!command` form every provider gets.
 
-    gpt-oss moves from ``codex_models`` to the MLflow provider, and Claude older than 4.5 is
-    dropped, before any provider or the model selector is built. ``model`` is used as given;
-    ``write_tool_config`` replaces an excluded one before calling here."""
+    ``claude_models`` holds one model per family; ``claude_model_ids`` adds the other Claude
+    versions Pi's model picker lists. gpt-oss moves from ``codex_models`` to the MLflow provider,
+    and Claude older than 4.5 is dropped, before any provider or the model selector is built.
+    ``model`` is used as given; ``write_tool_config`` replaces an excluded one before calling here."""
     claude_models, codex_models, gemini_models, oss_models = _servable_families(
         claude_models, codex_models, gemini_models, oss_models or []
     )
+    claude_ids = _claude_ids(claude_models, claude_model_ids)
     providers: dict = {}
     keys: list[list[str]] = [["model"]]
     # Pi expands header values that match an env var name. Our UA contains
@@ -499,7 +531,6 @@ def render_overlay(
     if gateway_url:
         ua_headers.update(workspace_headers(gateway_url))
 
-    claude_ids = sorted(set(claude_models.values()))
     if claude_ids:
         providers["databricks-claude"] = {
             "baseUrl": pi_base_urls["claude"],
@@ -547,7 +578,7 @@ def render_overlay(
         keys.append(["providers", "databricks-mlflow"])
     overlay: dict = {
         "model": _resolve_model_selector(
-            model, claude_models, codex_models, gemini_models, oss_models
+            model, claude_ids, codex_models, gemini_models, oss_models
         ),
     }
     if providers:
@@ -587,7 +618,7 @@ def _usable_model(state: dict, model: str) -> str:
     legacy (`databricks-oss/...`), is judged by the model it names.
     """
     bare = _strip_ug_provider(model)
-    if bare is None or serves_pi_model(bare):
+    if bare is None or serves_pi_model(bare, state):
         return model
     reason = (
         "Claude models older than 4.5 reject Pi's requests"
@@ -595,7 +626,8 @@ def _usable_model(state: dict, model: str) -> str:
         else "Pi does not support this model"
     )
     fallback = default_model(state)
-    if fallback is None:
+    # A fallback naming the same model would start Pi on the model it can't use.
+    if fallback is None or fallback == model:
         raise RuntimeError(
             f"Pi can't use {model}: {reason}, and no other Pi model is available on this "
             "workspace. Choose a Claude 4.5 or newer, GPT, Gemini or OSS model."
@@ -619,6 +651,7 @@ def write_tool_config(
         **(state.get("base_urls", {}).get("pi") or {}),
     }
     claude_models, codex_models, gemini_models, oss_models = _effective_model_families(state)
+    claude_model_ids = _effective_claude_model_ids(state)
     overlay, managed_keys = render_overlay(
         model,
         build_pi_api_key(state),
@@ -627,6 +660,7 @@ def write_tool_config(
         codex_models,
         gemini_models,
         oss_models,
+        claude_model_ids,
     )
     existing = read_json_safe(PI_CONFIG_PATH)
     providers = existing.get("providers")
@@ -665,7 +699,9 @@ def _managed_model_families(
     """Split a managed config's ``pi_models`` into the per-family inputs Pi's providers need.
 
     Pi builds one provider block per family, so a flat list has to be classified back out:
-    ``(claude, codex, gemini, oss)``, with gpt-oss under ``oss``. Returns None when the managed
+    ``(claude, codex, gemini, oss)``, with gpt-oss and the other MLflow chat models (Qwen, Llama,
+    Gemma) under ``oss``. A model discovery listed keeps discovery's bucket, whatever its name;
+    others are classified by name. Returns None when the managed
     models yield no family Pi can serve, leaving the workspace-wide discovery lists in play rather
     than writing a config with no usable provider.
     """
@@ -679,6 +715,13 @@ def _managed_model_families(
     for model in managed:
         if not isinstance(model, str) or not model.strip():
             continue
+        discovered = _discovered_family(state, model)
+        if discovered == "claude":
+            claude.setdefault(classify_model_family(model) or model, model)
+            continue
+        if discovered is not None:
+            {"codex": codex, "gemini": gemini, "oss": oss}[discovered].append(model)
+            continue
         family = classify_model_family(model)
         if family in ANTHROPIC_FAMILIES:
             if _serves_claude_model(model):
@@ -687,7 +730,7 @@ def _managed_model_families(
             (codex if _serves_codex_model(model) else oss).append(model)
         elif family == "gemini":
             gemini.append(model)
-        elif family == "oss":
+        elif is_mlflow_chat_model_name(model):
             oss.append(model)
     if not (claude or codex or gemini or oss):
         return None
@@ -707,6 +750,14 @@ def _effective_model_families(
     )
 
 
+def _effective_claude_model_ids(state: dict) -> list[str] | None:
+    """Every Claude version Pi lists: the managed list's, else discovery's full listing."""
+    ids = (
+        state.get("pi_models") if _managed_model_families(state) else state.get("all_claude_models")
+    )
+    return [m for m in ids if isinstance(m, str)] if isinstance(ids, list) else None
+
+
 def has_servable_models(state: dict) -> bool:
     """Whether ``write_tool_config`` renders at least one provider for ``state``."""
     return any(_servable_families(*_effective_model_families(state)))
@@ -715,11 +766,45 @@ def has_servable_models(state: dict) -> bool:
 def status_models(state: dict) -> list[str]:
     """The models ``write_tool_config`` gives Pi's providers, in provider order, deduplicated."""
     claude, codex, gemini, oss = _servable_families(*_effective_model_families(state))
-    return list(dict.fromkeys([*sorted(set(claude.values())), *codex, *gemini, *oss]))
+    claude_ids = _claude_ids(claude, _effective_claude_model_ids(state))
+    return list(dict.fromkeys([*claude_ids, *codex, *gemini, *oss]))
 
 
-def serves_pi_model(model_id: str) -> bool:
-    """Whether Pi has a provider for ``model_id``: Claude 4.5 or newer, GPT, Gemini or OSS."""
+def _discovered_family(state: dict, model_id: str) -> str | None:
+    """The provider input discovery bucketed ``model_id`` in (``claude``, ``codex``, ``gemini`` or
+    ``oss``; gpt-oss under ``oss``), or None when discovery didn't list it or Pi leaves it out.
+
+    Discovery buckets by the API types a service lists, so this keeps a model with an unfamiliar
+    name (`system.ai.custom-chat`) that name classification would drop."""
+    bare = _strip_ug_provider(model_id)
+    if bare is None or _excluded_model(bare):
+        return None
+
+    def listed(key: str) -> bool:
+        models = state.get(key)
+        return isinstance(models, list) and bare in models
+
+    claude_models = state.get("claude_models")
+    if (isinstance(claude_models, dict) and bare in claude_models.values()) or listed(
+        "all_claude_models"
+    ):
+        return "claude"
+    if listed("codex_models"):
+        return "codex" if _serves_codex_model(bare) else "oss"
+    if listed("gemini_models"):
+        return "gemini"
+    if listed("oss_models"):
+        return "oss"
+    return None
+
+
+def serves_pi_model(model_id: str, state: dict | None = None) -> bool:
+    """Whether Pi has a provider for ``model_id``: Claude 4.5 or newer, GPT, Gemini or OSS.
+
+    With ``state``, a model discovery listed is served whatever its name; others are judged by
+    name."""
+    if state is not None and _discovered_family(state, model_id) is not None:
+        return True
     # The legacy `claude-3-7-sonnet` scheme has no family `classify_model_family` recognizes.
     parsed = claude_version(model_id)
     if parsed is not None:
@@ -727,7 +812,7 @@ def serves_pi_model(model_id: str) -> bool:
     family = classify_model_family(model_id)
     if family in ANTHROPIC_FAMILIES:
         return _serves_claude_model(model_id)
-    return family in ("codex", "gemini", "oss")
+    return family in ("codex", "gemini") or is_mlflow_chat_model_name(model_id)
 
 
 def _excluded_model(model: str) -> bool:
@@ -746,11 +831,13 @@ def default_model(state: dict) -> str | None:
     the default.
     """
     managed_default = state.get("pi_default_model")
-    if isinstance(managed_default, str) and serves_pi_model(managed_default):
+    if isinstance(managed_default, str) and serves_pi_model(managed_default, state):
         return managed_default
     managed = state.get("pi_models")
     if isinstance(managed, list):
-        served = next((m for m in managed if isinstance(m, str) and serves_pi_model(m)), None)
+        served = next(
+            (m for m in managed if isinstance(m, str) and serves_pi_model(m, state)), None
+        )
         if served is not None:
             return served
     claude_models = state.get("claude_models") or {}

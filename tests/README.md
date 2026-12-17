@@ -2505,6 +2505,23 @@ Selectors under a current or legacy ug provider prefix are pinned to re-resolve 
 serving provider or fall back. These render `models.json` only; they do not establish that the gateway
 accepts the levels or limits, which was checked manually on Pi 1.5.0 for a subset.
 
+Capability discovery is covered by `TestDiscoverModelServicesByApiTypes` and its neighbours in
+`test_databricks.py`: listings shaped like the live UC model-services response put models that list
+`openai/v1/responses` (GPT first, then Grok) in `codex_models`, Gemini-API models in `gemini_models`,
+and other tool-calling MLflow chat models (GLM, Kimi, DeepSeek, gpt-oss, Qwen, Llama, Gemma) in
+`oss_models`. Embedding, non-chat and `function_calling: false` services are dropped, and services
+that list no API types fall back to names. The consumers are pinned too: Codex smart routing
+(`test_codex_routing.py`), managed model options (`test_managed_setup.py`), OpenCode/Kilo and the
+saved Claude version list (`test_cli.py`), and Claude's web-search model (`test_agent_claude.py`)
+keep GPT first and leave Grok, gpt-oss, Qwen, Llama and Gemma out where those agents can't use
+them. `test_agent_pi.py` pins Grok's and Qwen 3.5's levels, the new MLflow limits, and every listed
+Claude version in Pi's picker; it and `test_managed_resolve.py` also pin managed `pi_models` lists
+that name gpt-oss, Qwen, Llama or Gemma (bucketing, default and unservable warnings), and a
+discovered model with an unfamiliar name keeps discovery's bucket as an explicit model, in a
+managed list and as a managed list's only model. Explicit
+`function_calling: false` and embedding names are excluded even by the name fallback. These are
+component checks with stubbed listings, not live discovery.
+
 Shared native transcript parsing is checked by `test_integration_agent_helpers.py` and
 `test_integration_evidence.py`. These component checks protect existing journey evidence;
 they do not establish live agent coverage.

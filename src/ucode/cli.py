@@ -104,6 +104,7 @@ from ucode.databricks import (
     apply_pat_environment,
     build_shared_base_urls,
     cached_model_service_entries,
+    claude_ids_from_entries,
     databricks_cli_installed,
     discover_claude_models,
     discover_codex_models,
@@ -1008,6 +1009,7 @@ def configure_shared_state(
     copilot_reason: str | None = None
     copilot_models: list[copilot_agent.CopilotModel] | None = None
     claude_models = {}
+    all_claude_models: list[str] = []
     gemini_models = []
     codex_models = []
     oss_models = []
@@ -1034,6 +1036,11 @@ def configure_shared_state(
                 claude_models, claude_reason = ms_claude, ms_reason
                 if not claude_models:
                     claude_models, claude_reason = discover_claude_models(workspace, token)
+                # Every Claude version in this credential's listing for Pi's model picker. Without
+                # one, Pi lists the family models above.
+                all_claude_models = claude_ids_from_entries(
+                    cached_model_service_entries(workspace, token) or ()
+                )
             if want_gemini:
                 gemini_models, gemini_reason = ms_gemini, ms_reason
                 if not gemini_models:
@@ -1064,6 +1071,10 @@ def configure_shared_state(
     else:
         if want_claude:
             state["claude_models"] = claude_models
+            if all_claude_models:
+                state["all_claude_models"] = all_claude_models
+            else:
+                state.pop("all_claude_models", None)
         if want_gemini:
             state["gemini_models"] = gemini_models
         if want_codex:
@@ -2263,6 +2274,14 @@ def _live_status_model_state(state: dict, tools: set[str]) -> tuple[dict, str]:
     live["codex_models"] = codex_models
     live["gemini_models"] = gemini_models
     live["oss_models"] = oss_models
+    # Pi lists every Claude version from this listing, as configure saves it.
+    all_claude_models = claude_ids_from_entries(
+        cached_model_service_entries(workspace, token) or ()
+    )
+    if all_claude_models:
+        live["all_claude_models"] = all_claude_models
+    else:
+        live.pop("all_claude_models", None)
     live["opencode_models"] = opencode_family.discovered_models(
         claude_models, codex_models, gemini_models, oss_models
     )

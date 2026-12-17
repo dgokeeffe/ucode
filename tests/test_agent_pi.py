@@ -46,6 +46,7 @@ def _overlay(model: str, token: str = "tok", **kwargs):
         bundle["codex_models"],
         bundle["gemini_models"],
         bundle["oss_models"],
+        bundle.get("claude_model_ids"),
     )
 
 
@@ -227,6 +228,52 @@ class TestRenderOverlayAuthAndModels:
         overlay, _ = _overlay("gemini-2", gemini_models=["gemini-2", "gemini-2-pro"])
         ids = {m["id"] for m in overlay["providers"]["databricks-gemini"]["models"]}
         assert ids == {"gemini-2", "gemini-2-pro"}
+
+    def test_grok_joins_gpt_on_the_responses_provider(self):
+        grok = "system.ai.grok-4-7"
+        overlay, _ = _overlay(grok, codex_models=["system.ai.gpt-5-5", grok])
+
+        provider = overlay["providers"]["databricks-openai"]
+        assert provider["api"] == "openai-responses"
+        assert [m["id"] for m in provider["models"]] == ["system.ai.gpt-5-5", grok]
+        assert overlay["model"] == f"databricks-openai/{grok}"
+
+    def test_discovered_mlflow_models_reach_the_mlflow_provider(self):
+        oss = [
+            "system.ai.glm-5-2",
+            "system.ai.gpt-oss-120b",
+            "system.ai.qwen35-122b-a10b",
+            "system.ai.meta-llama-3-3-70b-instruct",
+            "system.ai.gemma-3-12b",
+        ]
+        overlay, _ = _overlay("system.ai.gpt-oss-120b", oss_models=oss)
+
+        assert [m["id"] for m in overlay["providers"]["databricks-mlflow"]["models"]] == oss
+        assert "databricks-openai" not in overlay["providers"]
+        assert overlay["model"] == "databricks-mlflow/system.ai.gpt-oss-120b"
+
+    def test_every_listed_claude_version_is_offered(self):
+        # Discovery keeps one model per family; Pi's picker also lists the other versions.
+        overlay, _ = _overlay(
+            "system.ai.claude-opus-4-8",
+            claude_models={"opus": "system.ai.claude-opus-5-5"},
+            claude_model_ids=[
+                "system.ai.claude-opus-4-1",
+                "system.ai.claude-opus-4-8",
+                "system.ai.claude-opus-5-5",
+                "system.ai.claude-sonnet-5",
+                "system.ai.gpt-5-5",
+            ],
+        )
+
+        ids = [m["id"] for m in overlay["providers"]["databricks-claude"]["models"]]
+        # Opus 4.1 is older than 4.5 and stays out; non-Claude ids are ignored.
+        assert ids == [
+            "system.ai.claude-opus-4-8",
+            "system.ai.claude-opus-5-5",
+            "system.ai.claude-sonnet-5",
+        ]
+        assert overlay["model"] == "databricks-claude/system.ai.claude-opus-4-8"
 
 
 class TestRenderOverlayManagedKeys:
@@ -549,6 +596,56 @@ class TestWriteToolConfig:
             assert legacy not in written_providers
         assert "databricks-claude" in written_providers
 
+    def test_config_lists_every_saved_claude_version(self, tmp_path, monkeypatch):
+        pi_mod, config_file, _, _ = self._setup(tmp_path, monkeypatch)
+        state = self._state(
+            claude_models={"opus": "system.ai.claude-opus-5-5"},
+            all_claude_models=["system.ai.claude-opus-4-8", "system.ai.claude-opus-5-5"],
+        )
+
+        with patch("ucode.agents.pi.save_state"):
+            pi_mod.write_tool_config(state, pi.default_model(state), token="tok")
+
+        written = json.loads(config_file.read_text())
+        assert [m["id"] for m in written["providers"]["databricks-claude"]["models"]] == [
+            "system.ai.claude-opus-4-8",
+            "system.ai.claude-opus-5-5",
+        ]
+        # The default stays the family model discovery chose.
+        assert written["model"] == "databricks-claude/system.ai.claude-opus-5-5"
+
+    def test_managed_list_keeps_several_versions_of_one_family(self, tmp_path, monkeypatch):
+        pi_mod, config_file, _, _ = self._setup(tmp_path, monkeypatch)
+        state = self._state(
+            all_claude_models=["system.ai.claude-sonnet-5"],
+            pi_models=["system.ai.claude-opus-4-8", "system.ai.claude-opus-5", "system.ai.gpt-5"],
+            pi_default_model="system.ai.claude-opus-5",
+        )
+
+        with patch("ucode.agents.pi.save_state"):
+            pi_mod.write_tool_config(state, pi.default_model(state), token="tok")
+
+        written = json.loads(config_file.read_text())
+        # The admin's list decides; discovery's other versions stay out.
+        assert [m["id"] for m in written["providers"]["databricks-claude"]["models"]] == [
+            "system.ai.claude-opus-4-8",
+            "system.ai.claude-opus-5",
+        ]
+        assert written["model"] == "databricks-claude/system.ai.claude-opus-5"
+
+    def test_managed_mlflow_default_is_rendered_on_the_mlflow_provider(self, tmp_path, monkeypatch):
+        pi_mod, config_file, settings_file, _ = self._setup(tmp_path, monkeypatch)
+        qwen = "system.ai.qwen35-122b-a10b"
+        state = self._state(pi_models=["system.ai.gpt-5", qwen], pi_default_model=qwen)
+
+        with patch("ucode.agents.pi.save_state"):
+            pi_mod.write_tool_config(state, pi.default_model(state), token="tok")
+
+        written = json.loads(config_file.read_text())
+        assert [m["id"] for m in written["providers"]["databricks-mlflow"]["models"]] == [qwen]
+        assert written["model"] == f"databricks-mlflow/{qwen}"
+        assert json.loads(settings_file.read_text())["defaultProvider"] == "databricks-mlflow"
+
     def test_config_written_with_correct_model_and_auth_command(self, tmp_path, monkeypatch):
         pi_mod, config_file, _, _ = self._setup(tmp_path, monkeypatch)
 
@@ -720,13 +817,34 @@ class TestManagedModels:
     def test_none_when_no_managed_model_is_servable(self):
         # A family discovery doesn't bucket yields no provider. Returning an all-empty tuple
         # would be truthy and suppress the fallback, writing a config with zero providers.
-        assert pi._managed_model_families({"pi_models": ["system.ai.qwen35-122b-a10b"]}) is None
+        assert pi._managed_model_families({"pi_models": ["system.ai.qwen3-embedding-0-6b"]}) is None
 
     def test_partially_servable_list_still_splits(self):
         families = pi._managed_model_families(
-            {"pi_models": ["system.ai.qwen35-122b-a10b", "system.ai.claude-opus-4-8"]}
+            {"pi_models": ["system.ai.qwen3-embedding-0-6b", "system.ai.claude-opus-4-8"]}
         )
         assert families == ({"opus": "system.ai.claude-opus-4-8"}, [], [], [])
+
+    def test_managed_mlflow_chat_models_land_on_the_mlflow_input(self):
+        # Qwen, Llama and Gemma reach Pi through discovery's API types; a managed list names them.
+        models = [
+            "system.ai.qwen35-122b-a10b",
+            "system.ai.gpt-5",
+            "system.ai.meta-llama-3-3-70b-instruct",
+            "system.ai.llama-4-maverick",
+            "system.ai.gemma-3-12b",
+        ]
+        state = {"pi_models": models}
+        assert pi._managed_model_families(state) == (
+            {},
+            ["system.ai.gpt-5"],
+            [],
+            [m for m in models if m != "system.ai.gpt-5"],
+        )
+        assert pi.default_model(state) == "system.ai.qwen35-122b-a10b"
+        only = {"pi_models": ["system.ai.gemma-3-12b"]}
+        assert pi._managed_model_families(only) == ({}, [], [], ["system.ai.gemma-3-12b"])
+        assert pi.default_model(only) == "system.ai.gemma-3-12b"
 
 
 class TestManagedDefaultModel:
@@ -923,7 +1041,7 @@ class TestUnservableModels:
 
     @pytest.mark.parametrize(
         "managed",
-        [["system.ai.claude-opus-4-1"], ["system.ai.qwen35-122b-a10b"]],
+        [["system.ai.claude-opus-4-1"], ["system.ai.qwen3-embedding-0-6b"]],
     )
     def test_unservable_managed_list_defaults_to_discovery(self, managed):
         # The config uses discovery for these; the default must come from the same lists.
@@ -1014,7 +1132,7 @@ class TestExcludedSelectedModel:
     def test_unservable_non_claude_falls_back_with_a_warning(self, tmp_path, monkeypatch):
         state = {"claude_models": {"opus": "system.ai.claude-opus-5-5"}}
 
-        warn = self._write(tmp_path, monkeypatch, state, "system.ai.qwen35-122b-a10b")
+        warn = self._write(tmp_path, monkeypatch, state, "system.ai.qwen3-embedding-0-6b")
 
         written = json.loads((tmp_path / "models.json").read_text())
         assert written["model"] == "databricks-claude/system.ai.claude-opus-5-5"
@@ -1022,10 +1140,10 @@ class TestExcludedSelectedModel:
 
     def test_unservable_non_claude_without_another_model_is_an_error(self, tmp_path, monkeypatch):
         with pytest.raises(RuntimeError, match="Pi does not support this model"):
-            self._write(tmp_path, monkeypatch, {}, "system.ai.qwen35-122b-a10b")
+            self._write(tmp_path, monkeypatch, {}, "system.ai.qwen3-embedding-0-6b")
 
     def test_unservable_managed_default_is_not_the_default(self):
-        state = {"pi_default_model": "system.ai.qwen35-122b-a10b"}
+        state = {"pi_default_model": "system.ai.qwen3-embedding-0-6b"}
 
         assert pi.default_model(state) is None
 
@@ -1040,7 +1158,7 @@ class TestExcludedSelectedModel:
         warn.assert_not_called()
         assert pi._usable_model(state, "openai/o3") == "openai/o3"
         with patch("ucode.agents.pi.print_warning"):
-            assert pi._usable_model(state, "system.ai.qwen35-122b-a10b") == (
+            assert pi._usable_model(state, "system.ai.qwen3-embedding-0-6b") == (
                 "system.ai.claude-opus-5-5"
             )
 
@@ -1071,7 +1189,7 @@ class TestExcludedSelectedModel:
         state = {"claude_models": {"opus": "system.ai.claude-opus-5-5"}}
 
         warn = self._write(
-            tmp_path, monkeypatch, state, "databricks-oss/system.ai.qwen35-122b-a10b"
+            tmp_path, monkeypatch, state, "databricks-oss/system.ai.qwen3-embedding-0-6b"
         )
 
         written = json.loads((tmp_path / "models.json").read_text())
@@ -1179,6 +1297,11 @@ _DOCUMENTED_LEVELS = {
     },
     "gpt-oss-120b": _NO_OFF_NO_MINIMAL,
     "gpt-oss-20b": _NO_OFF_NO_MINIMAL,
+    # Pi can't read Qwen 3.5's streamed reasoning, so only `off` (sent as `none`) is offered.
+    "qwen35-122b-a10b": {"off": "none"},
+    # Grok always reasons; the gateway rejects none, minimal and max (checked on both models).
+    "grok-4-6": {**_NO_OFF_NO_MINIMAL, "xhigh": "xhigh"},
+    "grok-4-7": {**_NO_OFF_NO_MINIMAL, "xhigh": "xhigh"},
 }
 
 
@@ -1209,7 +1332,9 @@ def _entry(model_id: str) -> dict:
         # Discovery buckets gpt-oss with GPT; Pi moves it to the MLflow provider.
         overlay, _ = _overlay(model_id, codex_models=[model_id])
         provider = "databricks-mlflow"
-    elif any(family in model_id for family in ("kimi-", "glm-", "deepseek-")):
+    elif any(
+        family in model_id for family in ("kimi-", "glm-", "deepseek-", "qwen", "llama", "gemma")
+    ):
         overlay, _ = _overlay(model_id, oss_models=[model_id])
         provider = "databricks-mlflow"
     else:
@@ -1264,6 +1389,13 @@ class TestModelEntries:
             ("system.ai.glm-5-2", 1_000_000, 131_072),
             ("system.ai.kimi-k3-1-pro", 1_000_000, 131_072),
             ("system.ai.gpt-oss-120b", 128_000, 25_000),
+            ("system.ai.qwen35-122b-a10b", 128_000, 25_000),
+            ("system.ai.qwen3-next-80b-a3b-instruct", 128_000, 10_000),
+            ("system.ai.llama-4-maverick", 128_000, 8_192),
+            ("system.ai.meta-llama-3-3-70b-instruct", 128_000, 8_192),
+            ("system.ai.gemma-3-12b", 128_000, 8_192),
+            # The gateway lists no window for Grok, so it keeps the Responses fallback.
+            ("system.ai.grok-4-7", 128_000, 16_384),
             # Unlisted GLM keeps the shared family limits; other unlisted models get the floor.
             ("system.ai.glm-4-6", 200_000, 25_000),
             ("system.ai.deepseek-v4-1-flash", 128_000, 8_192),
@@ -1395,6 +1527,27 @@ class TestModelEntries:
         # default instead of a value it might reject.
         assert set(_entry(model_id)) == {"id", "contextWindow", "maxTokens"}
 
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "system.ai.qwen3-next-80b-a3b-instruct",
+            "system.ai.llama-4-maverick",
+            "system.ai.gemma-3-12b",
+        ],
+    )
+    def test_capability_discovered_mlflow_models_get_limits_only(self, model_id):
+        assert set(_entry(model_id)) == {"id", "contextWindow", "maxTokens"}
+
+    def test_grok_stays_text_only(self):
+        # Grok's model services list no image input.
+        entry = _entry("system.ai.grok-4-7")
+
+        assert "input" not in entry
+        assert "inputLimits" not in entry
+
+    def test_unverified_grok_models_get_limits_only(self):
+        assert set(_entry("system.ai.grok-5")) == {"id", "contextWindow", "maxTokens"}
+
     def test_mlflow_entries_stay_text_only(self):
         # Image input through the MLflow route is unverified, so Pi keeps its text-only default.
         assert "input" not in _entry("system.ai.kimi-k3")
@@ -1484,3 +1637,91 @@ class TestManagedModelEntries:
         assert by_id["system.ai.claude-opus-5-5"]["contextWindow"] == 1_000_000
         assert by_id["system.ai.gpt-5"]["thinkingLevelMap"] == {"off": None}
         assert by_id["system.ai.gemini-3-1-pro"]["reasoning"] is True
+
+
+class TestDiscoveredUnfamiliarModels:
+    """Discovery buckets by API type, so a listed model can have a name Pi doesn't recognize."""
+
+    CUSTOM = "system.ai.custom-chat"
+
+    def _write(self, tmp_path, monkeypatch, state: dict, model: str):
+        TestWriteToolConfig()._setup(tmp_path, monkeypatch)
+        with patch("ucode.agents.pi.save_state"), patch("ucode.agents.pi.print_warning") as warn:
+            pi.write_tool_config(
+                {"workspace": WS, "base_urls": {"pi": _base_urls()}, **state}, model, token="tok"
+            )
+        providers = json.loads((tmp_path / "models.json").read_text())
+        return providers, warn
+
+    def _ids(self, written: dict) -> dict[str, list[str]]:
+        return {name: [m["id"] for m in p["models"]] for name, p in written["providers"].items()}
+
+    def test_explicit_discovered_model_is_kept_without_a_warning(self, tmp_path, monkeypatch):
+        state = {"oss_models": [self.CUSTOM], "codex_models": ["system.ai.gpt-5"]}
+
+        assert not pi.serves_pi_model(self.CUSTOM)
+        assert pi.serves_pi_model(self.CUSTOM, state)
+        written, warn = self._write(tmp_path, monkeypatch, state, self.CUSTOM)
+
+        assert written["model"] == f"databricks-mlflow/{self.CUSTOM}"
+        warn.assert_not_called()
+
+    def test_managed_list_renders_a_discovered_model(self, tmp_path, monkeypatch):
+        state = {"oss_models": [self.CUSTOM], "pi_models": [self.CUSTOM, "system.ai.gpt-5"]}
+
+        assert pi._managed_model_families(state) == ({}, ["system.ai.gpt-5"], [], [self.CUSTOM])
+        written, warn = self._write(tmp_path, monkeypatch, state, pi.default_model(state))
+
+        assert self._ids(written) == {
+            "databricks-openai": ["system.ai.gpt-5"],
+            "databricks-mlflow": [self.CUSTOM],
+        }
+        warn.assert_not_called()
+
+    def test_singleton_managed_list_keeps_its_model_as_default(self, tmp_path, monkeypatch):
+        # The managed list stays in force rather than falling back to full discovery.
+        state = {
+            "oss_models": [self.CUSTOM],
+            "codex_models": ["system.ai.gpt-5"],
+            "pi_models": [self.CUSTOM],
+        }
+
+        assert pi.default_model(state) == self.CUSTOM
+        written, warn = self._write(tmp_path, monkeypatch, state, pi.default_model(state))
+
+        assert written["model"] == f"databricks-mlflow/{self.CUSTOM}"
+        assert self._ids(written) == {"databricks-mlflow": [self.CUSTOM]}
+        warn.assert_not_called()
+
+    def test_discovered_buckets_win_over_name_classification(self):
+        state = {
+            "codex_models": ["system.ai.custom-responses", "system.ai.gpt-oss-120b"],
+            "gemini_models": ["system.ai.custom-vision"],
+            "all_claude_models": ["system.ai.custom-claude"],
+            "pi_models": [
+                "system.ai.custom-responses",
+                "system.ai.gpt-oss-120b",
+                "system.ai.custom-vision",
+                "system.ai.custom-claude",
+            ],
+        }
+
+        assert pi._managed_model_families(state) == (
+            {"system.ai.custom-claude": "system.ai.custom-claude"},
+            ["system.ai.custom-responses"],
+            ["system.ai.custom-vision"],
+            ["system.ai.gpt-oss-120b"],
+        )
+
+    def test_discovery_does_not_serve_pre_4_5_claude(self):
+        old = "system.ai.claude-3-7-sonnet"
+        assert not pi.serves_pi_model(old, {"all_claude_models": [old]})
+
+    def test_a_fallback_naming_the_same_model_is_an_error(self, tmp_path, monkeypatch):
+        # A default that is the unservable model itself must not warn "Starting on X instead".
+        state = {"claude_models": {}}
+        with (
+            patch("ucode.agents.pi.default_model", return_value="system.ai.qwen3-embedding-0-6b"),
+            pytest.raises(RuntimeError, match="Pi does not support this model"),
+        ):
+            pi._usable_model(state, "system.ai.qwen3-embedding-0-6b")

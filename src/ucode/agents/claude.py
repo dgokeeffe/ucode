@@ -77,6 +77,7 @@ from ucode.databricks import (
     maybe_add_gpt_1m_suffix,
     model_service_relay_lookup,
     model_services_need_subscription_relay,
+    runs_web_search_tool,
     subscription_relay_candidates,
     ug_binary,
 )
@@ -238,8 +239,15 @@ def minimum_version_error() -> str | None:
 
 
 def select_web_search_model(models: list[str]) -> str | None:
-    """Keep web search on its preferred models as new coding models become available."""
-    models = [model.strip() for model in models if isinstance(model, str) and model.strip()]
+    """Keep web search on its preferred models as new coding models become available.
+
+    Only models that run the hosted `web_search` tool are candidates: Grok answers on the
+    Responses route but never runs it, and gpt-oss isn't served there."""
+    models = [
+        model.strip()
+        for model in models
+        if isinstance(model, str) and model.strip() and runs_web_search_tool(model.strip())
+    ]
     return next(
         (model for model in WEB_SEARCH_MODEL_PREFERENCES if model in models),
         next(iter(models), None),
