@@ -66,6 +66,7 @@ from ucode.agents import copilot as copilot_agent
 from ucode.agents import (
     launch as launch_agent,
 )
+from ucode.agents import pi as pi_agent
 from ucode.agents.args import has_explicit_model_arg
 from ucode.agents.codex import revert_legacy_shared_config
 from ucode.agents.pi import PI_SETTINGS_BACKUP_PATH, PI_SETTINGS_PATH
@@ -333,7 +334,7 @@ _DISCOVERY_CONSUMERS: dict[str, tuple[str, ...]] = {
     "claude": ("claude", "opencode", "kilo", "copilot", "pi"),
     "codex": ("codex", "opencode", "kilo", "copilot", "pi"),
     "gemini": ("gemini", "opencode", "kilo", "pi", "antigravity"),
-    "oss": ("opencode", "kilo"),
+    "oss": ("opencode", "kilo", "pi"),
 }
 
 
@@ -994,8 +995,10 @@ def configure_shared_state(
         or "kilo" in tools
     )
     # Codex smart routing can select OSS models such as GLM, so a Codex-only
-    # configure must persist that discovered family too.
-    want_oss = fetch_all or "opencode" in tools or "kilo" in tools or "codex" in tools
+    # configure must persist that discovered family too. Pi serves them on its MLflow provider.
+    want_oss = (
+        fetch_all or "opencode" in tools or "kilo" in tools or "codex" in tools or "pi" in tools
+    )
     want_copilot = fetch_all or "copilot" in tools
 
     claude_reason: str | None = None
@@ -2202,11 +2205,8 @@ def _status_models(tool: str, state: dict) -> list[str]:
     elif tool == "antigravity":
         models = list(antigravity_agent.model_catalog(state).values())
     elif tool == "pi":
-        models = _model_values(state.get("pi_models")) or (
-            _model_values(state.get("claude_models"))
-            + _model_values(state.get("codex_models"))
-            + _model_values(state.get("gemini_models"))
-        )
+        # Pi skips models it can't serve, and an allowlist with none falls back to discovery.
+        models = pi_agent.status_models(state)
     else:
         models = []
     return list(dict.fromkeys(models))

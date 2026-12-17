@@ -21,6 +21,7 @@ def _base_urls() -> dict[str, str]:
         "claude": f"{WS}/ai-gateway/anthropic",
         "openai": f"{WS}/ai-gateway/codex/v1",
         "gemini": f"{WS}/ai-gateway/gemini/v1beta",
+        "oss": f"{WS}/ai-gateway/mlflow/v1",
     }
 
 
@@ -30,6 +31,7 @@ def _empty() -> dict:
         "claude_models": {},
         "codex_models": [],
         "gemini_models": [],
+        "oss_models": [],
     }
 
 
@@ -43,6 +45,7 @@ def _overlay(model: str, token: str = "tok", **kwargs):
         bundle["claude_models"],
         bundle["codex_models"],
         bundle["gemini_models"],
+        bundle["oss_models"],
     )
 
 
@@ -98,6 +101,32 @@ class TestRenderOverlayProviders:
             "databricks-gemini",
         }
 
+    def test_mlflow_provider_uses_openai_completions(self):
+        overlay, keys = _overlay("system.ai.glm-5-3", oss_models=["system.ai.glm-5-3"])
+        provider = overlay["providers"]["databricks-mlflow"]
+        assert provider["api"] == "openai-completions"
+        assert provider["baseUrl"] == f"{WS}/ai-gateway/mlflow/v1"
+        assert provider["authHeader"] is True
+        assert ["providers", "databricks-mlflow"] in keys
+        assert overlay["model"] == "databricks-mlflow/system.ai.glm-5-3"
+
+    def test_no_mlflow_provider_without_oss_models(self):
+        overlay, keys = _overlay("gpt-5", codex_models=["gpt-5"])
+        assert "databricks-mlflow" not in overlay["providers"]
+        assert ["providers", "databricks-mlflow"] not in keys
+
+    def test_render_overlay_without_oss_argument_still_moves_gpt_oss(self):
+        # Callers that predate the MLflow provider pass only three model lists.
+        overlay, _ = pi.render_overlay(
+            "system.ai.gpt-oss-120b",
+            "tok",
+            _base_urls(),
+            {},
+            ["system.ai.gpt-oss-120b"],
+            [],
+        )
+        assert set(overlay["providers"]) == {"databricks-mlflow"}
+
 
 class TestRenderOverlayUserAgent:
     def test_user_agent_set_on_all_three_providers(self, monkeypatch):
@@ -151,6 +180,18 @@ class TestRenderOverlayCompatFlags:
         )
         assert "compat" not in overlay["providers"]["databricks-openai"]
         assert "compat" not in overlay["providers"]["databricks-gemini"]
+
+    def test_mlflow_omits_the_openai_fields_mlflow_models_reject(self):
+        # gpt-oss, Qwen and Llama reject `store`, `max_completion_tokens` and
+        # `prompt_cache_retention` ("json: unknown field"); Qwen rejects the developer role.
+        overlay, _ = _overlay("system.ai.kimi-k3", oss_models=["system.ai.kimi-k3"])
+        assert overlay["providers"]["databricks-mlflow"]["compat"] == {
+            "supportsStore": False,
+            "supportsStrictMode": False,
+            "maxTokensField": "max_tokens",
+            "supportsDeveloperRole": False,
+            "supportsLongCacheRetention": False,
+        }
 
 
 class TestRenderOverlayAuthAndModels:
@@ -251,6 +292,14 @@ class TestPiDefaultModel:
     def test_falls_back_to_gemini(self):
         state = {"claude_models": {}, "codex_models": [], "gemini_models": ["gemini-2"]}
         assert pi.default_model(state) == "gemini-2"
+
+    def test_falls_back_to_mlflow_models_last(self):
+        state = {"codex_models": ["system.ai.gpt-oss-120b"], "oss_models": ["system.ai.glm-5-3"]}
+        assert pi.default_model(state) == "system.ai.glm-5-3"
+        assert pi.default_model({**state, "gemini_models": ["gemini-2"]}) == "gemini-2"
+        assert pi.default_model({"codex_models": ["system.ai.gpt-oss-20b"]}) == (
+            "system.ai.gpt-oss-20b"
+        )
 
     def test_returns_none_when_empty(self):
         assert pi.default_model({}) is None
@@ -544,7 +593,9 @@ class TestWriteToolConfig:
 
     def test_every_provider_gets_the_auth_command(self, tmp_path, monkeypatch):
         pi_mod, config_file, _, _ = self._setup(tmp_path, monkeypatch)
-        state = self._state(codex_models=["gpt-5"], gemini_models=["gemini-2"])
+        state = self._state(
+            codex_models=["gpt-5"], gemini_models=["gemini-2"], oss_models=["system.ai.glm-5-2"]
+        )
 
         with (
             patch("ucode.agents.pi.get_databricks_token", return_value="tok"),
@@ -553,8 +604,40 @@ class TestWriteToolConfig:
             pi_mod.write_tool_config(state, "claude-sonnet", token="tok")
 
         providers = json.loads(config_file.read_text())["providers"]
-        for name in ("databricks-claude", "databricks-openai", "databricks-gemini"):
+        for name in pi_mod.PROVIDER_NAMES:
             assert providers[name]["apiKey"].startswith("!"), name
+
+    def test_discovered_oss_and_gpt_oss_land_on_the_mlflow_provider(self, tmp_path, monkeypatch):
+        pi_mod, config_file, _, _ = self._setup(tmp_path, monkeypatch)
+        state = self._state(
+            codex_models=["system.ai.gpt-5", "system.ai.gpt-oss-120b"],
+            oss_models=["system.ai.kimi-k3"],
+        )
+
+        with patch("ucode.agents.pi.save_state"):
+            pi_mod.write_tool_config(state, "claude-sonnet", token="tok")
+
+        providers = json.loads(config_file.read_text())["providers"]
+        assert [m["id"] for m in providers["databricks-mlflow"]["models"]] == [
+            "system.ai.kimi-k3",
+            "system.ai.gpt-oss-120b",
+        ]
+        assert [m["id"] for m in providers["databricks-openai"]["models"]] == ["system.ai.gpt-5"]
+
+    def test_saved_base_urls_without_an_mlflow_entry_get_the_workspace_route(
+        self, tmp_path, monkeypatch
+    ):
+        # State saved before the MLflow provider existed has only the three older routes.
+        pi_mod, config_file, _, _ = self._setup(tmp_path, monkeypatch)
+        saved = {k: v for k, v in _base_urls().items() if k != "oss"}
+        state = self._state(base_urls={"pi": saved}, oss_models=["system.ai.glm-5-3"])
+
+        with patch("ucode.agents.pi.save_state"):
+            pi_mod.write_tool_config(state, "claude-sonnet", token="tok")
+
+        providers = json.loads(config_file.read_text())["providers"]
+        assert providers["databricks-mlflow"]["baseUrl"] == f"{WS}/ai-gateway/mlflow/v1"
+        assert providers["databricks-claude"]["baseUrl"] == saved["claude"]
 
     def test_settings_pins_default_provider_and_model(self, tmp_path, monkeypatch):
         # Without this, Pi's `findInitialModel` can fall through to a built-in
@@ -618,21 +701,32 @@ class TestManagedModels:
             {"opus": "system.ai.claude-opus-4-8"},
             ["system.ai.gpt-5"],
             ["system.ai.gemini-3-flash"],
+            [],
         )
+
+    def test_managed_oss_models_land_on_the_mlflow_input(self):
+        state = {"pi_models": ["system.ai.kimi-k3", "system.ai.gpt-oss-20b", "system.ai.gpt-5"]}
+        assert pi._managed_model_families(state) == (
+            {},
+            ["system.ai.gpt-5"],
+            [],
+            ["system.ai.kimi-k3", "system.ai.gpt-oss-20b"],
+        )
+        assert pi.default_model(state) == "system.ai.kimi-k3"
 
     def test_no_split_without_managed_models(self):
         assert pi._managed_model_families({"claude_models": {"opus": "x"}}) is None
 
     def test_none_when_no_managed_model_is_servable(self):
-        # Pi has no OSS provider, so an oss-only list yields no families. Returning an all-empty
-        # tuple would be truthy and suppress the fallback, writing a config with zero providers.
-        assert pi._managed_model_families({"pi_models": ["system.ai.kimi-k2-7-code"]}) is None
+        # A family discovery doesn't bucket yields no provider. Returning an all-empty tuple
+        # would be truthy and suppress the fallback, writing a config with zero providers.
+        assert pi._managed_model_families({"pi_models": ["system.ai.qwen35-122b-a10b"]}) is None
 
     def test_partially_servable_list_still_splits(self):
         families = pi._managed_model_families(
-            {"pi_models": ["system.ai.kimi-k2-7-code", "system.ai.claude-opus-4-8"]}
+            {"pi_models": ["system.ai.qwen35-122b-a10b", "system.ai.claude-opus-4-8"]}
         )
-        assert families == ({"opus": "system.ai.claude-opus-4-8"}, [], [])
+        assert families == ({"opus": "system.ai.claude-opus-4-8"}, [], [], [])
 
 
 class TestManagedDefaultModel:
@@ -640,10 +734,10 @@ class TestManagedDefaultModel:
 
     def test_pi_default_model_wins_over_allowlist(self):
         state = {
-            "pi_default_model": "admin-chosen-default",
+            "pi_default_model": "system.ai.gpt-5-2",
             "pi_models": ["system.ai.claude-opus-4-8", "system.ai.gpt-5"],
         }
-        assert pi.default_model(state) == "admin-chosen-default"
+        assert pi.default_model(state) == "system.ai.gpt-5-2"
 
     def test_falls_back_to_pi_models_without_default(self):
         state = {"pi_models": ["system.ai.claude-opus-4-8"]}
@@ -747,20 +841,44 @@ class TestUnservableModels:
         assert "providers" not in overlay
         assert ["providers", "databricks-claude"] not in keys
 
-    def test_default_model_skips_old_claude(self):
+    def test_gpt_oss_moves_from_the_responses_provider_to_mlflow(self):
+        # Its model service declares only the MLflow route.
+        overlay, _ = _overlay(
+            "system.ai.gpt-oss-120b",
+            codex_models=["system.ai.gpt-5", "system.ai.gpt-oss-120b", "system.ai.gpt-oss-20b"],
+        )
+
+        ids = [m["id"] for m in overlay["providers"]["databricks-openai"]["models"]]
+        assert ids == ["system.ai.gpt-5"]
+        mlflow_ids = [m["id"] for m in overlay["providers"]["databricks-mlflow"]["models"]]
+        assert mlflow_ids == ["system.ai.gpt-oss-120b", "system.ai.gpt-oss-20b"]
+        assert overlay["model"] == "databricks-mlflow/system.ai.gpt-oss-120b"
+
+    def test_gpt_oss_listed_in_both_inputs_appears_once(self):
+        overlay, _ = _overlay(
+            "system.ai.gpt-oss-20b",
+            codex_models=["system.ai.gpt-oss-20b"],
+            oss_models=["system.ai.gpt-oss-20b", "system.ai.glm-5-3"],
+        )
+
+        ids = [m["id"] for m in overlay["providers"]["databricks-mlflow"]["models"]]
+        assert ids == ["system.ai.gpt-oss-20b", "system.ai.glm-5-3"]
+        assert "databricks-openai" not in overlay["providers"]
+
+    def test_default_model_skips_unservable_models(self):
         state = {
             "claude_models": {"opus": "system.ai.claude-opus-4-1"},
             "codex_models": ["system.ai.gpt-oss-120b", "system.ai.gpt-5"],
         }
-        # Main's order among the GPT models is kept, gpt-oss included.
-        assert pi.default_model(state) == "system.ai.gpt-oss-120b"
+        # gpt-oss is on the MLflow provider, which comes after the GPT models.
+        assert pi.default_model(state) == "system.ai.gpt-5"
         assert pi.default_model({"claude_models": {"opus": "system.ai.claude-opus-4-1"}}) is None
 
     def test_managed_list_skips_unservable_models(self, tmp_path, monkeypatch):
         state = {
             "pi_models": [
-                "system.ai.gpt-oss-120b",
                 "system.ai.claude-opus-4-1",
+                "system.ai.gpt-oss-120b",
                 "system.ai.claude-opus-5-5",
                 "system.ai.gpt-6-sol",
             ]
@@ -769,10 +887,19 @@ class TestUnservableModels:
         providers = _written_providers(tmp_path, monkeypatch, state)
 
         assert _ids(providers["databricks-claude"]) == ["system.ai.claude-opus-5-5"]
-        assert _ids(providers["databricks-openai"]) == [
-            "system.ai.gpt-oss-120b",
-            "system.ai.gpt-6-sol",
-        ]
+        assert _ids(providers["databricks-openai"]) == ["system.ai.gpt-6-sol"]
+        # gpt-oss moves to the MLflow provider.
+        assert _ids(providers["databricks-mlflow"]) == ["system.ai.gpt-oss-120b"]
+        assert pi.default_model(state) == "system.ai.gpt-oss-120b"
+        gpt_oss_only = {"pi_models": ["system.ai.gpt-oss-120b"]}
+        assert pi.default_model(gpt_oss_only) == "system.ai.gpt-oss-120b"
+
+    def test_managed_gpt_oss_default_is_the_default(self):
+        state = {
+            "pi_default_model": "system.ai.gpt-oss-120b",
+            "pi_models": ["system.ai.gpt-oss-120b", "system.ai.gpt-5"],
+        }
+
         assert pi.default_model(state) == "system.ai.gpt-oss-120b"
 
     @pytest.mark.parametrize(
@@ -793,13 +920,10 @@ class TestUnservableModels:
         assert not pi.serves_pi_model(excluded)
 
         assert pi.default_model(state) == "system.ai.gpt-5"
-        assert pi.default_model({**state, "pi_default_model": "system.ai.gpt-oss-120b"}) == (
-            "system.ai.gpt-oss-120b"
-        )
 
     @pytest.mark.parametrize(
         "managed",
-        [["system.ai.claude-opus-4-1"], ["system.ai.kimi-k2-7-code"]],
+        [["system.ai.claude-opus-4-1"], ["system.ai.qwen35-122b-a10b"]],
     )
     def test_unservable_managed_list_defaults_to_discovery(self, managed):
         # The config uses discovery for these; the default must come from the same lists.
@@ -887,6 +1011,73 @@ class TestExcludedSelectedModel:
 
         assert not (tmp_path / "models.json").exists()
 
+    def test_unservable_non_claude_falls_back_with_a_warning(self, tmp_path, monkeypatch):
+        state = {"claude_models": {"opus": "system.ai.claude-opus-5-5"}}
+
+        warn = self._write(tmp_path, monkeypatch, state, "system.ai.qwen35-122b-a10b")
+
+        written = json.loads((tmp_path / "models.json").read_text())
+        assert written["model"] == "databricks-claude/system.ai.claude-opus-5-5"
+        assert "Pi does not support this model" in warn.call_args.args[0]
+
+    def test_unservable_non_claude_without_another_model_is_an_error(self, tmp_path, monkeypatch):
+        with pytest.raises(RuntimeError, match="Pi does not support this model"):
+            self._write(tmp_path, monkeypatch, {}, "system.ai.qwen35-122b-a10b")
+
+    def test_unservable_managed_default_is_not_the_default(self):
+        state = {"pi_default_model": "system.ai.qwen35-122b-a10b"}
+
+        assert pi.default_model(state) is None
+
+    def test_a_third_party_provider_selector_is_kept(self, tmp_path, monkeypatch):
+        # Pi's own `openai` provider, not a Databricks one: passed through, while an unqualified
+        # model Pi can't serve still falls back.
+        state = {"claude_models": {"opus": "system.ai.claude-opus-5-5"}}
+
+        warn = self._write(tmp_path, monkeypatch, state, "openai/o3")
+
+        assert json.loads((tmp_path / "models.json").read_text())["model"] == "openai/o3"
+        warn.assert_not_called()
+        assert pi._usable_model(state, "openai/o3") == "openai/o3"
+        with patch("ucode.agents.pi.print_warning"):
+            assert pi._usable_model(state, "system.ai.qwen35-122b-a10b") == (
+                "system.ai.claude-opus-5-5"
+            )
+
+    @pytest.mark.parametrize(
+        "selector",
+        [
+            "databricks-openai/system.ai.gpt-oss-120b",
+            "databricks-oss/system.ai.gpt-oss-120b",
+            "databricks-codex/system.ai.gpt-oss-120b",
+        ],
+    )
+    def test_a_stale_ug_provider_prefix_moves_to_the_serving_provider(
+        self, tmp_path, monkeypatch, selector
+    ):
+        # gpt-oss is on the MLflow provider now; an old or wrong ug prefix must not stick.
+        state = {"codex_models": ["system.ai.gpt-5", "system.ai.gpt-oss-120b"]}
+
+        warn = self._write(tmp_path, monkeypatch, state, selector)
+
+        written = json.loads((tmp_path / "models.json").read_text())
+        settings = json.loads((tmp_path / "settings.json").read_text())
+        assert written["model"] == "databricks-mlflow/system.ai.gpt-oss-120b"
+        assert settings["defaultProvider"] == "databricks-mlflow"
+        warn.assert_not_called()
+
+    def test_an_unservable_model_under_a_legacy_prefix_falls_back(self, tmp_path, monkeypatch):
+        # `databricks-oss/` is ug's own legacy provider, not a third-party one.
+        state = {"claude_models": {"opus": "system.ai.claude-opus-5-5"}}
+
+        warn = self._write(
+            tmp_path, monkeypatch, state, "databricks-oss/system.ai.qwen35-122b-a10b"
+        )
+
+        written = json.loads((tmp_path / "models.json").read_text())
+        assert written["model"] == "databricks-claude/system.ai.claude-opus-5-5"
+        assert "Pi does not support this model" in warn.call_args.args[0]
+
     def test_a_served_model_is_kept_without_a_warning(self, tmp_path, monkeypatch):
         state = {"claude_models": {"opus": "system.ai.claude-opus-5-5"}, "codex_models": ["gpt-5"]}
 
@@ -965,6 +1156,29 @@ _DOCUMENTED_LEVELS = {
     # The doc lists minimal for 3.1 Pro, but the gateway rejects it.
     "gemini-3-1-pro": _NO_OFF_NO_MINIMAL,
     "gemini-2-5-pro": _BUDGET,
+    # MLflow models: hybrid ones turn reasoning off with `none`; levels the doc says fall back to
+    # `max` or alias another tier are hidden.
+    "glm-5-2": {"off": "none", "high": "high", "max": "max"},
+    "glm-5-3": {"low": "low", "high": "high", "max": "max"},
+    "glm-5-3-flash": {"low": "low", "high": "high", "max": "max"},
+    "kimi-k3": {"off": "none", "low": "low", "high": "high", "max": "max"},
+    "kimi-k3-1-pro": {"off": "none", "low": "low", "high": "high", "max": "max"},
+    "deepseek-v4-1-flash": {
+        "off": "none",
+        "low": "low",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max",
+    },
+    "deepseek-v4-1-flash-1017": {
+        "off": "none",
+        "low": "low",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max",
+    },
+    "gpt-oss-120b": _NO_OFF_NO_MINIMAL,
+    "gpt-oss-20b": _NO_OFF_NO_MINIMAL,
 }
 
 
@@ -991,6 +1205,13 @@ def _entry(model_id: str) -> dict:
     elif "gemini-" in model_id:
         overlay, _ = _overlay(model_id, gemini_models=[model_id])
         provider = "databricks-gemini"
+    elif "gpt-oss" in model_id.replace(".", "-"):
+        # Discovery buckets gpt-oss with GPT; Pi moves it to the MLflow provider.
+        overlay, _ = _overlay(model_id, codex_models=[model_id])
+        provider = "databricks-mlflow"
+    elif any(family in model_id for family in ("kimi-", "glm-", "deepseek-")):
+        overlay, _ = _overlay(model_id, oss_models=[model_id])
+        provider = "databricks-mlflow"
     else:
         overlay, _ = _overlay(model_id, codex_models=[model_id])
         provider = "databricks-openai"
@@ -1039,6 +1260,13 @@ class TestModelEntries:
             ("system.ai.gemini-4-carbon", 1_048_576, 32_768),
             ("system.ai.gemini-2-0-flash", 128_000, 8_192),
             ("system.ai.gemini-3-pro-image", 65_536, 32_768),
+            ("system.ai.glm-5-3-flash", 1_048_576, 131_072),
+            ("system.ai.glm-5-2", 1_000_000, 131_072),
+            ("system.ai.kimi-k3-1-pro", 1_000_000, 131_072),
+            ("system.ai.gpt-oss-120b", 128_000, 25_000),
+            # Unlisted GLM keeps the shared family limits; other unlisted models get the floor.
+            ("system.ai.glm-4-6", 200_000, 25_000),
+            ("system.ai.deepseek-v4-1-flash", 128_000, 8_192),
         ],
     )
     def test_limits_are_model_specific(self, model_id, context, output):
@@ -1161,10 +1389,15 @@ class TestModelEntries:
     def test_gpt_models_without_documented_levels_get_limits_only(self, model_id):
         assert set(_entry(model_id)) == {"id", "contextWindow", "maxTokens"}
 
-    def test_gpt_oss_keeps_a_bare_entry(self):
-        # gpt-oss shares the GPT bucket by name but is not a GPT model: no GPT limits, reasoning
-        # or images.
-        assert _entry("system.ai.gpt-oss-120b") == {"id": "system.ai.gpt-oss-120b"}
+    @pytest.mark.parametrize("model_id", ["system.ai.glm-6", "system.ai.kimi-k4"])
+    def test_undocumented_mlflow_models_get_limits_only(self, model_id):
+        # Without a documented level map Pi sends no reasoning_effort, so the model uses its own
+        # default instead of a value it might reject.
+        assert set(_entry(model_id)) == {"id", "contextWindow", "maxTokens"}
+
+    def test_mlflow_entries_stay_text_only(self):
+        # Image input through the MLflow route is unverified, so Pi keeps its text-only default.
+        assert "input" not in _entry("system.ai.kimi-k3")
 
     @pytest.mark.parametrize(
         "model_id",

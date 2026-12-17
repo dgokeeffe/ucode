@@ -2847,11 +2847,27 @@ _MODEL_TOKEN_LIMITS: dict[str, dict[str, int]] = {
 }
 
 
+def _lookup_canonical_limits(
+    table: tuple[tuple[str, dict[str, int]], ...], model_id: str
+) -> dict[str, int] | None:
+    """The first ``table`` limits whose key is ``model_id``'s canonical name or a `<key>-` prefix
+    of it, or None."""
+    name = canonical_model_name(model_id)
+    for key, limits in table:
+        if name == key or name.startswith(f"{key}-"):
+            return dict(limits)
+    return None
+
+
 def model_token_limits(model_id: str) -> dict[str, int] | None:
     """Return ``{"context": ..., "output": ...}`` limits for ``model_id``, or None.
 
-    Matches by family substring (e.g. any ``*glm*`` id). None means the model
-    has no known limits and the agent should not pin any."""
+    Per-model MLflow limits (``_OSS_TOKEN_LIMITS``) win; otherwise matches by family substring
+    (e.g. any ``*glm*`` id). None means the model has no known limits and the agent should not
+    pin any."""
+    per_model = _lookup_canonical_limits(_OSS_TOKEN_LIMITS, model_id)
+    if per_model is not None:
+        return per_model
     for family, limits in _MODEL_TOKEN_LIMITS.items():
         if family in model_id:
             return dict(limits)
@@ -2897,11 +2913,7 @@ _GPT_FALLBACK_LIMITS = {"context": 128_000, "output": 16_384}
 
 def gpt_model_token_limits(model_id: str) -> dict[str, int]:
     """``{"context": ..., "output": ...}`` for a GPT model, else a conservative 128K/16K."""
-    name = canonical_model_name(model_id)
-    for family, limits in _GPT_TOKEN_LIMITS:
-        if name == family or name.startswith(f"{family}-"):
-            return dict(limits)
-    return dict(_GPT_FALLBACK_LIMITS)
+    return _lookup_canonical_limits(_GPT_TOKEN_LIMITS, model_id) or dict(_GPT_FALLBACK_LIMITS)
 
 
 # Gemini limits. The gateway's model listing has no Gemini rows, so these come from Pi 1.10.0's
@@ -2928,6 +2940,29 @@ def gemini_model_token_limits(model_id: str) -> dict[str, int]:
     if any(name == key or name.startswith(f"{key}-") for key in _GEMINI_32K_OUTPUT_MODELS):
         return {**_GEMINI_TEXT_LIMITS, "output": 32_768}
     return dict(_GEMINI_TEXT_LIMITS)
+
+
+# Per-model limits of chat models on `/ai-gateway/mlflow/v1`, keyed by canonical name and ordered
+# most specific first; a key matches the name or a `<key>-` prefix. Output caps are the largest
+# `max_tokens` the gateway accepts (GLM 5.x 128K; gpt-oss 25K, "cannot be greater than
+# max_output_tokens 25000"). Kimi K3 accepts `max_tokens` up to its whole window, so 128K bounds
+# a runaway answer. Context windows come from each model's serving-endpoint description.
+_OSS_TOKEN_LIMITS: tuple[tuple[str, dict[str, int]], ...] = (
+    ("glm-5-3", {"context": 1_048_576, "output": 131_072}),
+    ("glm-5-2", {"context": 1_000_000, "output": 131_072}),
+    ("kimi-k3", {"context": 1_000_000, "output": 131_072}),
+    ("gpt-oss", {"context": 128_000, "output": 25_000}),
+)
+# A model with no entry or family limits gets a floor the gateway accepts: a low output cap
+# truncates an answer, while one above the gateway's cap fails the request.
+_OSS_FALLBACK_LIMITS = {"context": 128_000, "output": 8_192}
+
+
+def oss_model_token_limits(model_id: str) -> dict[str, int]:
+    """``{"context": ..., "output": ...}`` for an MLflow chat model, never uncapped.
+
+    Per-model and family limits come from ``model_token_limits``, then a conservative floor."""
+    return model_token_limits(model_id) or dict(_OSS_FALLBACK_LIMITS)
 
 
 @dataclass(frozen=True)
@@ -5840,12 +5875,13 @@ def build_pi_base_urls(workspace: str) -> dict[str, str]:
     # - openai-completions       appends `/chat/completions`
     #
     # So the baseUrls below stop just before the suffix Pi will tack on.
-    # Compat flags applied per-provider in agents/pi.py; required for `oss`
-    # only (MLflow rejects `store` and `tools[].function.strict`).
+    # Compat flags applied per-provider in agents/pi.py; the `oss` provider
+    # needs them because MLflow models reject several OpenAI request fields.
     return {
         "claude": build_tool_base_url("claude", workspace),
         "openai": build_tool_base_url("codex", workspace),
         "gemini": build_tool_base_url("gemini", workspace) + "/v1beta",
+        "oss": f"{workspace}/ai-gateway/mlflow/v1",
     }
 
 

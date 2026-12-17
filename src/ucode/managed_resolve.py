@@ -213,9 +213,9 @@ def managed_unservable_models(managed: dict, tool: str) -> list[str]:
 
     Only non-empty when *every* named model is unservable, which is when the translation yields
     nothing, so the caller can say why the admin's list had no effect. OpenCode and Kilo
-    leave out gpt-oss. Pi skips OSS and Claude older than 4.5. Copilot serves only Claude and
-    GPT. For Kilo and OpenCode the installed machine-wide allow-list also denies access to
-    the developer's own Databricks models.
+    leave out gpt-oss. Pi serves Claude 4.5 or newer, GPT, Gemini and OSS. Copilot serves only
+    Claude and GPT. For Kilo and OpenCode the installed machine-wide allow-list also denies
+    access to the developer's own Databricks models.
     """
     if tool == "copilot":
         from ucode.agents.copilot import classify_copilot_model
