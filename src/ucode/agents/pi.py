@@ -38,6 +38,11 @@ The OSS models discovery finds (GLM, Kimi, DeepSeek) and gpt-oss go to
 model service declares only the MLflow route, so Pi moves it there. Claude
 models older than 4.5 reject Pi's Anthropic request shape and are left out.
 
+Claude entries take `contextWindow` and `maxTokens` from the limits the gateway's
+Anthropic listing reports for the model (saved at discovery), else from
+`claude_token_limits`, the name-based limits Copilot also falls back to. The listing
+comes first because a custom service name says nothing about the model it serves.
+
 Each provider's `apiKey` is pi's `!command` config value rather than a baked
 bearer, so pi mints one per request via `ug auth-token` and nothing that
 expires is written to `models.json` (the on-demand model OpenCode's auth plugin
@@ -52,7 +57,7 @@ import shlex
 import signal
 
 from ucode import metrics
-from ucode.agents.copilot import claude_token_limits
+from ucode.agents.copilot import claude_token_limits, saved_limits
 from ucode.config_io import (
     APP_DIR,
     ToolSpec,
@@ -65,6 +70,7 @@ from ucode.constants import AI_GATEWAY_REQUEST_TAGS_HEADER
 from ucode.custom_oauth import state_cli_profile
 from ucode.databricks import (
     ANTHROPIC_FAMILIES,
+    AnthropicModelCatalog,
     build_auth_token_argv,
     build_pi_base_urls,
     canonical_model_name,
@@ -78,6 +84,7 @@ from ucode.databricks import (
     oss_model_token_limits,
 )
 from ucode.os_compatibility import subprocess_cross_os
+from ucode.smart_routing.routing import unwrap_anthropic_gateway_model
 from ucode.state import mark_tool_managed, save_state
 from ucode.telemetry import agent_version, ucode_user_agent, ug_version
 from ucode.ui import print_warning
@@ -178,6 +185,23 @@ def _mlflow_models(oss_models: list[str], codex_models: list[str]) -> list[str]:
     return list(dict.fromkeys([*oss_models, *(m for m in codex_models if is_gpt_oss_model(m))]))
 
 
+# Per-workspace `{model: [max_input_tokens, max_tokens]}` from the gateway's Anthropic listing,
+# for every model it reports limits for (Claude and GPT among them). Only Claude entries read it
+# today.
+MODEL_LIMITS_STATE_KEY = "pi_model_limits"
+
+
+def model_limits_state(listing: AnthropicModelCatalog) -> dict[str, list[int]]:
+    """The listing's limits in the form discovery saves under ``MODEL_LIMITS_STATE_KEY``.
+
+    The listing names some services by gateway alias (``anthropic-aigw-<hash>-<name>``); Pi
+    sends the full name, so the limits are keyed by it."""
+    return {
+        unwrap_anthropic_gateway_model(model): list(limit)
+        for model, limit in listing.model_id_to_limits.items()
+    }
+
+
 def _servable_families(
     claude_models: dict[str, str],
     codex_models: list[str],
@@ -254,8 +278,10 @@ def _claude_token_limits(model_id: str) -> tuple[int, int]:
     return claude_token_limits(model_id) or (200_000, 32_000)
 
 
-def _claude_model_entry(model_id: str) -> dict:
-    context, output = _claude_token_limits(model_id)
+def _claude_model_entry(model_id: str, listed_limits: dict[str, tuple[int, int]]) -> dict:
+    # The limits the gateway's Anthropic listing reported at discovery, else the name-based
+    # Claude limits shared with Copilot. Neither costs a request at launch.
+    context, output = listed_limits.get(model_id) or _claude_token_limits(model_id)
     entry: dict = {
         "id": model_id,
         "reasoning": True,
@@ -512,6 +538,7 @@ def render_overlay(
     gemini_models: list[str],
     oss_models: list[str] | None = None,
     claude_model_ids: list[str] | None = None,
+    model_limits: dict[str, tuple[int, int]] | None = None,
 ) -> tuple[dict, list[list[str]]]:
     """Return (overlay, managed_key_paths) for Pi's private agent config.
 
@@ -521,7 +548,9 @@ def render_overlay(
     ``claude_models`` holds one model per family; ``claude_model_ids`` adds the other Claude
     versions Pi's model picker lists. gpt-oss moves from ``codex_models`` to the MLflow provider,
     and Claude older than 4.5 is dropped, before any provider or the model selector is built.
-    ``model`` is used as given; ``write_tool_config`` replaces an excluded one before calling here."""
+    ``model`` is used as given; ``write_tool_config`` replaces an excluded one before calling here.
+    ``model_limits`` holds the gateway-listed ``(max_input_tokens, max_tokens)`` per model."""
+    listed_limits = model_limits or {}
     claude_models, codex_models, gemini_models, oss_models = _servable_families(
         claude_models, codex_models, gemini_models, oss_models or []
     )
@@ -555,7 +584,7 @@ def render_overlay(
                 "sendSessionAffinityHeaders": True,
             },
             "headers": ua_headers,
-            "models": [_claude_model_entry(m) for m in claude_ids],
+            "models": [_claude_model_entry(m, listed_limits) for m in claude_ids],
         }
         keys.append(["providers", "databricks-claude"])
     if codex_models:
@@ -674,6 +703,7 @@ def write_tool_config(
         gemini_models,
         oss_models,
         claude_model_ids,
+        saved_limits(state.get(MODEL_LIMITS_STATE_KEY)),
     )
     existing = read_json_safe(PI_CONFIG_PATH)
     providers = existing.get("providers")
