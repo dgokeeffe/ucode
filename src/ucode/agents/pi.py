@@ -17,9 +17,9 @@ Per-provider `compat` flags work around fields the gateway translators reject:
   instead, which the gateway accepts.
 
 Gateway model ids are not in Pi's built-in catalog, so a bare `{"id": ...}`
-entry gets Pi's custom-model defaults, which include no thinking. Each entry
-therefore declares `reasoning` and a `thinkingLevelMap` of the levels the model
-accepts.
+entry gets Pi's custom-model defaults: no thinking and text-only input. Each
+entry therefore declares `reasoning`, a `thinkingLevelMap` of the levels the
+model accepts, and image input for the models that take images.
 
 OSS / Databricks-foundation models (Llama, Qwen, etc.) are not exposed via
 pi today — they live behind /ai-gateway/mlflow/v1 with per-model
@@ -101,6 +101,26 @@ LEGACY_PROVIDER_NAMES = ("databricks-anthropic", "databricks-codex", "databricks
 # for a hidden level to an offered one, so it never sends a value the model rejects.
 ThinkingLevelMap = dict[str, str | None]
 
+# Image handling Pi applies to a model that declares image input. `images.resize` is what bounds
+# a request today: Pi encodes each image once, when it enters the history, and its default cap of
+# 4.5 MiB base64 per image lets a session of screenshots grow into tens of megabytes. The 768 KiB
+# cap makes Pi downscale or JPEG-compress dense images instead. `maxRequestBytes` is advisory: Pi
+# 1.10.0 records it but does not yet rewrite or reject history based on it (Pi's docs/models.md).
+# Its value is the request-body limit Unity Gateway is believed to enforce (32 MiB); that figure
+# is not documented in this repo.
+_GATEWAY_MAX_REQUEST_BYTES = 32 * 1024 * 1024
+_IMAGE_INPUT_LIMITS: dict[str, object] = {
+    "maxRequestBytes": _GATEWAY_MAX_REQUEST_BYTES,
+    "images": {
+        "resize": {
+            "maxWidth": 2000,
+            "maxHeight": 2000,
+            "maxBytes": 768 * 1024,
+            "jpegQuality": 80,
+        }
+    },
+}
+
 
 def _claude_thinking_level_map(model_id: str) -> ThinkingLevelMap | None:
     """Levels for Claude models that need adaptive thinking, else None (budget thinking).
@@ -131,7 +151,12 @@ def _claude_thinking_level_map(model_id: str) -> ThinkingLevelMap | None:
 
 
 def _claude_model_entry(model_id: str) -> dict:
-    entry: dict = {"id": model_id, "reasoning": True}
+    entry: dict = {
+        "id": model_id,
+        "reasoning": True,
+        "input": ["text", "image"],
+        "inputLimits": _IMAGE_INPUT_LIMITS,
+    }
     level_map = _claude_thinking_level_map(model_id)
     if level_map is not None:
         # No `supportsMidConvoEffort`, which Pi's own catalog sets for the Claude 5.5 models,
@@ -191,11 +216,28 @@ def _gpt_thinking_level_map(name: str) -> ThinkingLevelMap | None:
     return None
 
 
+# GPT models that accept images but not reasoning settings (Pi's OpenAI catalog). Every GPT model
+# with a level map above accepts images too.
+_GPT_VISION_WITHOUT_REASONING = ("gpt-4o", "gpt-4-1")
+# Name segments of the GPT-4o audio, speech and realtime models, which share the `gpt-4o` prefix
+# but take no image input (`gpt-4o-transcribe`, `gpt-4o-mini-tts`, `gpt-4o-audio-preview`).
+_GPT_NON_VISION_SEGMENTS = frozenset({"audio", "transcribe", "tts", "realtime"})
+
+
+def _gpt_takes_images_without_reasoning(name: str) -> bool:
+    return _is_gpt_variant(
+        name, *_GPT_VISION_WITHOUT_REASONING
+    ) and _GPT_NON_VISION_SEGMENTS.isdisjoint(name.split("-"))
+
+
 def _gpt_model_entry(model_id: str) -> dict:
     entry: dict = {"id": model_id}
-    level_map = _gpt_thinking_level_map(canonical_model_name(model_id))
+    name = canonical_model_name(model_id)
+    level_map = _gpt_thinking_level_map(name)
     if level_map is not None:
         entry.update(reasoning=True, thinkingLevelMap=level_map)
+    if level_map is not None or _gpt_takes_images_without_reasoning(name):
+        entry.update(input=["text", "image"], inputLimits=_IMAGE_INPUT_LIMITS)
     return entry
 
 
@@ -242,7 +284,7 @@ def _gemini_model_entry(model_id: str) -> dict:
     entry: dict = {"id": model_id}
     key = _gemini_thinking_key(canonical_model_name(model_id))
     if key is not None:
-        entry["reasoning"] = True
+        entry.update(reasoning=True, input=["text", "image"], inputLimits=_IMAGE_INPUT_LIMITS)
         level_map = _GEMINI_THINKING_LEVEL_MAPS[key]
         if level_map is not None:
             entry["thinkingLevelMap"] = dict(level_map)

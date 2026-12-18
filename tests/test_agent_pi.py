@@ -663,8 +663,8 @@ def _entry(model_id: str) -> dict:
 
 
 class TestModelEntries:
-    """Gateway ids aren't in Pi's catalog, so each entry declares the thinking Pi would otherwise
-    default to off."""
+    """Gateway ids aren't in Pi's catalog, so each entry declares the thinking and image input Pi
+    would otherwise default to off."""
 
     @pytest.mark.parametrize("vendor_id", sorted(_DOCUMENTED_LEVELS))
     @pytest.mark.parametrize("prefix", ["system.ai.", "databricks-"])
@@ -673,6 +673,82 @@ class TestModelEntries:
 
         assert entry["reasoning"] is True
         assert _effective_levels(entry.get("thinkingLevelMap")) == _DOCUMENTED_LEVELS[vendor_id]
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "system.ai.claude-opus-5-5",
+            "system.ai.gpt-6-sol",
+            "system.ai.gpt-5",
+            "system.ai.gemini-4-argon",
+        ],
+    )
+    def test_image_input_carries_the_gateway_request_cap(self, model_id):
+        entry = _entry(model_id)
+
+        assert entry["input"] == ["text", "image"]
+        assert entry["inputLimits"] == {
+            "maxRequestBytes": 32 * 1024 * 1024,
+            "images": {
+                "resize": {
+                    "maxWidth": 2000,
+                    "maxHeight": 2000,
+                    "maxBytes": 768 * 1024,
+                    "jpegQuality": 80,
+                }
+            },
+        }
+
+    @pytest.mark.parametrize(
+        "model_id",
+        ["system.ai.gpt-4o", "system.ai.gpt-4o-mini", "system.ai.gpt-4-1", "gpt-4.1-nano"],
+    )
+    def test_vision_gpt_models_without_reasoning_take_images(self, model_id):
+        entry = _entry(model_id)
+
+        assert entry["input"] == ["text", "image"]
+        assert entry["inputLimits"]["maxRequestBytes"] == 32 * 1024 * 1024
+        assert "reasoning" not in entry
+        assert "thinkingLevelMap" not in entry
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "system.ai.gpt-4o-transcribe",
+            "system.ai.gpt-4o-mini-transcribe",
+            "system.ai.gpt-4o-mini-tts",
+            "system.ai.gpt-4o-audio-preview",
+            "system.ai.gpt-4o-realtime-preview",
+            # A longer name must not match the `gpt-4o` key by prefix alone.
+            "system.ai.gpt-4omni",
+        ],
+    )
+    def test_audio_and_lookalike_gpt_4o_models_stay_text_only(self, model_id):
+        assert "input" not in _entry(model_id)
+        assert "inputLimits" not in _entry(model_id)
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "system.ai.gemini-4-carbon",
+            "system.ai.gemini-4-neon",
+            "system.ai.gemini-4-hydrogen",
+            # A suffixed id takes its family's treatment.
+            "system.ai.gemini-3-8-flash-preview",
+        ],
+    )
+    def test_mapped_and_suffixed_gemini_models_take_images(self, model_id):
+        entry = _entry(model_id)
+
+        assert entry["input"] == ["text", "image"]
+        assert entry["inputLimits"]["images"]["resize"]["maxBytes"] == 768 * 1024
+
+    @pytest.mark.parametrize(
+        "model_id",
+        ["system.ai.gemini-3-pro-image", "system.ai.gemini-3-1-flash-image"],
+    )
+    def test_image_generation_gemini_models_declare_no_image_input(self, model_id):
+        assert "input" not in _entry(model_id)
 
     def test_adaptive_claude_models_force_adaptive_thinking(self):
         assert _entry("system.ai.claude-haiku-5-5")["compat"] == {"forceAdaptiveThinking": True}
@@ -708,7 +784,6 @@ class TestModelEntries:
             # A later minor release must not match an earlier one's `gpt-5-1` / `gpt-5-2` key.
             "system.ai.gpt-5-10",
             "system.ai.gpt-5-20",
-            "system.ai.gpt-4o",
             # gpt-oss shares the GPT bucket by name but is not a GPT model.
             "system.ai.gpt-oss-120b",
         ],
@@ -765,7 +840,11 @@ class TestModelEntries:
         assert _entry("system.ai.claude-fable-5-fast")["compat"] == {"forceAdaptiveThinking": True}
 
     def test_unversioned_claude_ids_reason_with_budget_thinking(self):
-        assert _entry("test-claude-model") == {"id": "test-claude-model", "reasoning": True}
+        entry = _entry("test-claude-model")
+
+        assert entry["reasoning"] is True
+        assert "thinkingLevelMap" not in entry
+        assert "compat" not in entry
 
 
 class TestManagedModelEntries:

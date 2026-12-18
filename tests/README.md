@@ -88,6 +88,9 @@ Pi's model-entry tests in `test_agent_pi.py` pin each documented Claude, GPT and
 model's thinking levels, the adaptive-thinking flag (and that the thinking-binding flag the
 gateway rejects stays off), suffixed Gemini ids taking their family's levels, and the bare
 entries of models with no documented levels (gpt-oss and image-generation Gemini included).
+They also pin image input and its `inputLimits` (the per-image resize, plus the advisory
+request-size figure) for Claude, the GPT models with levels or vision, and the mapped Gemini
+models, and that GPT-4o audio, speech and realtime variants stay text-only.
 `test_databricks.py` covers Claude version parsing and canonical model names. These render
 `models.json` only; they do not establish that the gateway accepts the levels, which was
 checked manually on Pi 1.10.0 for a subset: the GPT-6 `off` levels, GPT-6.3 Astra, Haiku 5.5,
