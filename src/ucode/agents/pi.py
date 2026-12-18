@@ -17,14 +17,16 @@ Per-provider `compat` flags work around fields the gateway translators reject:
   instead, which the gateway accepts.
 
 Gateway model ids are not in Pi's built-in catalog, so a bare `{"id": ...}`
-entry gets Pi's custom-model defaults: no thinking and text-only input. Each
-entry therefore declares `reasoning`, a `thinkingLevelMap` of the levels the
-model accepts, and image input for the models that take images.
+entry gets Pi's custom-model defaults: no thinking, text-only input, a 128K
+context and 16K output. Each entry therefore declares its limits, image input,
+reasoning and a `thinkingLevelMap` of the levels the model accepts. Claude
+limits are `claude_token_limits`, the name-based limits Copilot also uses.
 
 OSS / Databricks-foundation models (Llama, Qwen, etc.) are not exposed via
 pi today — they live behind /ai-gateway/mlflow/v1 with per-model
 `max_tokens` caps that pi has no global way to honor without per-model
-config we don't currently maintain.
+config we don't currently maintain. gpt-oss is bucketed with the GPT models by
+name and keeps a bare entry on the Responses provider.
 
 Each provider's `apiKey` is pi's `!command` config value rather than a baked
 bearer, so pi mints one per request via `ug auth-token` and nothing that
@@ -40,6 +42,7 @@ import shlex
 import signal
 
 from ucode import metrics
+from ucode.agents.copilot import claude_token_limits
 from ucode.config_io import (
     APP_DIR,
     ToolSpec,
@@ -57,7 +60,9 @@ from ucode.databricks import (
     canonical_model_name,
     classify_model_family,
     claude_version,
+    gemini_model_token_limits,
     get_databricks_token,
+    gpt_model_token_limits,
 )
 from ucode.os_compatibility import subprocess_cross_os
 from ucode.state import mark_tool_managed, save_state
@@ -150,12 +155,33 @@ def _claude_thinking_level_map(model_id: str) -> ThinkingLevelMap | None:
     return None
 
 
+def _claude_token_limits(model_id: str) -> tuple[int, int]:
+    """``(contextWindow, maxTokens)`` for a Claude entry.
+
+    Name-based limits shared with Copilot: their windows match what the gateway's Anthropic
+    listing reports, and they cost no request at launch. A variant id
+    (`claude-sonnet-4-6-thinking`, `claude-fable-5-fast`) is looked up by its family and version,
+    the same reading the thinking levels use; `claude_token_limits` alone doesn't recognise the
+    suffix and would give the 200K/32K fallback."""
+    parsed = claude_version(model_id)
+    if parsed is not None:
+        family, (major, minor) = parsed
+        base = f"claude-{family}-{major}-{minor}" if minor else f"claude-{family}-{major}"
+        limits = claude_token_limits(base)
+        if limits is not None:
+            return limits
+    return claude_token_limits(model_id) or (200_000, 32_000)
+
+
 def _claude_model_entry(model_id: str) -> dict:
+    context, output = _claude_token_limits(model_id)
     entry: dict = {
         "id": model_id,
         "reasoning": True,
         "input": ["text", "image"],
         "inputLimits": _IMAGE_INPUT_LIMITS,
+        "contextWindow": context,
+        "maxTokens": output,
     }
     level_map = _claude_thinking_level_map(model_id)
     if level_map is not None:
@@ -176,7 +202,7 @@ _GPT_SOL_TERRA_LUNA = tuple(
 
 
 # The original GPT-5 models, the only ones that accept `minimal`. Other GPT-5 ids without a
-# documented map (plain GPT-5.6, GPT-5 Codex, later releases) keep a bare entry.
+# documented map (plain GPT-5.6, GPT-5 Codex, later releases) get limits only.
 _ORIGINAL_GPT_5 = frozenset({"gpt-5", "gpt-5-mini", "gpt-5-nano"})
 
 
@@ -231,8 +257,17 @@ def _gpt_takes_images_without_reasoning(name: str) -> bool:
 
 
 def _gpt_model_entry(model_id: str) -> dict:
-    entry: dict = {"id": model_id}
     name = canonical_model_name(model_id)
+    if name.startswith("gpt-oss"):
+        # gpt-oss shares the GPT bucket by name but is an OSS model: keep its bare entry and
+        # Pi's defaults rather than claim GPT limits, reasoning or image input for it.
+        return {"id": model_id}
+    limits = gpt_model_token_limits(model_id)
+    entry: dict = {
+        "id": model_id,
+        "contextWindow": limits["context"],
+        "maxTokens": limits["output"],
+    }
     level_map = _gpt_thinking_level_map(name)
     if level_map is not None:
         entry.update(reasoning=True, thinkingLevelMap=level_map)
@@ -244,7 +279,7 @@ def _gpt_model_entry(model_id: str) -> dict:
 # Gemini levels from the Databricks reasoning-models doc, then Pi's catalog for models the doc
 # doesn't list. A `None` value means reasoning with every Pi level through `high`. A key matches
 # its own name or a `<key>-` variant (`gemini-3-1-pro-preview`), most specific key first. Models
-# with no key, and image-generation variants, keep a bare entry, so Pi sends no thinking config.
+# with no key, and image-generation variants, get limits only, so Pi sends no thinking config.
 _GEMINI_THINKING_LEVEL_MAPS: dict[str, ThinkingLevelMap | None] = {
     # The Gemini 4 models always reason: the gateway rejects `minimal` and a thinking budget (Pi's
     # off path) with HTTP 400. Neon also accepts `xhigh`; Carbon rejects it.
@@ -281,7 +316,12 @@ def _gemini_thinking_key(name: str) -> str | None:
 
 
 def _gemini_model_entry(model_id: str) -> dict:
-    entry: dict = {"id": model_id}
+    limits = gemini_model_token_limits(model_id)
+    entry: dict = {
+        "id": model_id,
+        "contextWindow": limits["context"],
+        "maxTokens": limits["output"],
+    }
     key = _gemini_thinking_key(canonical_model_name(model_id))
     if key is not None:
         entry.update(reasoning=True, input=["text", "image"], inputLimits=_IMAGE_INPUT_LIMITS)

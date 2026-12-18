@@ -663,8 +663,8 @@ def _entry(model_id: str) -> dict:
 
 
 class TestModelEntries:
-    """Gateway ids aren't in Pi's catalog, so each entry declares the thinking and image input Pi
-    would otherwise default to off."""
+    """Gateway ids aren't in Pi's catalog, so each entry declares what Pi would otherwise default
+    to 128K/16K, text-only and no thinking."""
 
     @pytest.mark.parametrize("vendor_id", sorted(_DOCUMENTED_LEVELS))
     @pytest.mark.parametrize("prefix", ["system.ai.", "databricks-"])
@@ -673,6 +673,42 @@ class TestModelEntries:
 
         assert entry["reasoning"] is True
         assert _effective_levels(entry.get("thinkingLevelMap")) == _DOCUMENTED_LEVELS[vendor_id]
+
+    @pytest.mark.parametrize(
+        ("model_id", "context", "output"),
+        [
+            ("system.ai.claude-opus-5-5", 1_000_000, 128_000),
+            ("system.ai.claude-sonnet-4-6", 1_000_000, 128_000),
+            ("system.ai.claude-haiku-5-5", 1_000_000, 128_000),
+            ("system.ai.claude-fable-5-1", 1_000_000, 128_000),
+            ("system.ai.claude-sonnet-4-5", 200_000, 32_000),
+            # A variant id keeps its model's limits, as it keeps its thinking levels.
+            ("system.ai.claude-sonnet-4-6-thinking", 1_000_000, 128_000),
+            ("system.ai.claude-opus-4-7-thinking", 1_000_000, 128_000),
+            ("system.ai.claude-fable-5-fast", 1_000_000, 128_000),
+            ("system.ai.claude-sonnet-4-5-thinking", 200_000, 32_000),
+            ("system.ai.gpt-6-sol", 1_050_000, 128_000),
+            ("system.ai.gpt-6-1-sol", 1_050_000, 128_000),
+            ("system.ai.gpt-6-3-astra", 1_050_000, 128_000),
+            ("system.ai.gpt-6-luna", 1_050_000, 128_000),
+            ("system.ai.gpt-5-6-terra", 1_050_000, 128_000),
+            ("system.ai.gpt-5-5-pro", 1_050_000, 128_000),
+            ("system.ai.gpt-5-5", 272_000, 128_000),
+            ("system.ai.gpt-5-4-mini", 400_000, 128_000),
+            ("system.ai.gpt-5", 400_000, 128_000),
+            ("system.ai.gemini-3-1-pro", 1_048_576, 65_536),
+            ("system.ai.gemini-3-1-pro-preview", 1_048_576, 65_536),
+            ("system.ai.gemini-4-neon", 1_048_576, 65_536),
+            ("system.ai.gemini-4-argon", 1_048_576, 32_768),
+            ("system.ai.gemini-4-carbon", 1_048_576, 32_768),
+            ("system.ai.gemini-2-0-flash", 128_000, 8_192),
+            ("system.ai.gemini-3-pro-image", 65_536, 32_768),
+        ],
+    )
+    def test_limits_are_model_specific(self, model_id, context, output):
+        entry = _entry(model_id)
+
+        assert (entry["contextWindow"], entry["maxTokens"]) == (context, output)
 
     @pytest.mark.parametrize(
         "model_id",
@@ -784,12 +820,15 @@ class TestModelEntries:
             # A later minor release must not match an earlier one's `gpt-5-1` / `gpt-5-2` key.
             "system.ai.gpt-5-10",
             "system.ai.gpt-5-20",
-            # gpt-oss shares the GPT bucket by name but is not a GPT model.
-            "system.ai.gpt-oss-120b",
         ],
     )
-    def test_gpt_models_without_documented_levels_keep_a_bare_entry(self, model_id):
-        assert _entry(model_id) == {"id": model_id}
+    def test_gpt_models_without_documented_levels_get_limits_only(self, model_id):
+        assert set(_entry(model_id)) == {"id", "contextWindow", "maxTokens"}
+
+    def test_gpt_oss_keeps_a_bare_entry(self):
+        # gpt-oss shares the GPT bucket by name but is not a GPT model: no GPT limits, reasoning
+        # or images.
+        assert _entry("system.ai.gpt-oss-120b") == {"id": "system.ai.gpt-oss-120b"}
 
     @pytest.mark.parametrize(
         "model_id",
@@ -801,8 +840,8 @@ class TestModelEntries:
             "system.ai.gemini-5-future",
         ],
     )
-    def test_undocumented_and_image_generation_gemini_models_keep_a_bare_entry(self, model_id):
-        assert _entry(model_id) == {"id": model_id}
+    def test_undocumented_and_image_generation_gemini_models_get_limits_only(self, model_id):
+        assert set(_entry(model_id)) == {"id", "contextWindow", "maxTokens"}
 
     @pytest.mark.parametrize(
         ("variant", "family"),
@@ -820,7 +859,7 @@ class TestModelEntries:
         assert _entry(variant)["reasoning"] is True
 
     def test_a_later_gemini_minor_does_not_match_an_earlier_key(self):
-        assert _entry("system.ai.gemini-3-10-flash") == {"id": "system.ai.gemini-3-10-flash"}
+        assert set(_entry("system.ai.gemini-3-10-flash")) == {"id", "contextWindow", "maxTokens"}
 
     def test_dotted_ids_resolve_like_dashed_ones(self):
         assert _entry("gemini-3.8-flash")["thinkingLevelMap"] == {"minimal": None}
@@ -845,6 +884,7 @@ class TestModelEntries:
         assert entry["reasoning"] is True
         assert "thinkingLevelMap" not in entry
         assert "compat" not in entry
+        assert (entry["contextWindow"], entry["maxTokens"]) == (200_000, 32_000)
 
 
 class TestManagedModelEntries:
@@ -872,5 +912,6 @@ class TestManagedModelEntries:
             "system.ai.gemini-3-1-pro",
         }
         assert by_id["system.ai.claude-opus-5-5"]["compat"] == {"forceAdaptiveThinking": True}
+        assert by_id["system.ai.claude-opus-5-5"]["contextWindow"] == 1_000_000
         assert by_id["system.ai.gpt-5"]["thinkingLevelMap"] == {"off": None}
         assert by_id["system.ai.gemini-3-1-pro"]["reasoning"] is True

@@ -2853,6 +2853,73 @@ def canonical_model_name(model_id: str) -> str:
     return bare_model_name(model_id).replace(".", "-")
 
 
+# Context and output limits of GPT models on the Responses route, for agents that size their
+# context from client-side metadata (gateway ids are not in their built-in catalogs). Keyed by
+# canonical name; a key matches the name or a `<key>-` prefix, and the first match wins, so a
+# longer key must come before any shorter key that is its prefix (`gpt-5-5-pro` before `gpt-5-5`,
+# everything GPT-5 before the `gpt-5` floor).
+#
+# Confirmed by the gateway's model listing, which reports max_input_tokens 922,000 and max_tokens
+# 128,000 (1,050,000 together) for GPT-5.6 Sol/Terra/Luna, GPT-6 Sol/Luna/Astra, GPT-6.1
+# Sol/Terra, GPT-6.2 Sol/Astra and GPT-6.3 Astra. The bare `gpt-6` key covers those GPT-6 models
+# and keeps a new GPT-6 variant off the 128K fallback.
+#
+# The listing has no rows for GPT-5.5, GPT-5.4 or older, so every other row is OpenAI's published
+# limit and unverified on the gateway (the Pro models' 1.05M included).
+_GPT_TOKEN_LIMITS: tuple[tuple[str, dict[str, int]], ...] = (
+    ("gpt-6", {"context": 1_050_000, "output": 128_000}),
+    ("gpt-5-6-sol", {"context": 1_050_000, "output": 128_000}),
+    ("gpt-5-6-terra", {"context": 1_050_000, "output": 128_000}),
+    ("gpt-5-6-luna", {"context": 1_050_000, "output": 128_000}),
+    ("gpt-5-5-pro", {"context": 1_050_000, "output": 128_000}),
+    ("gpt-5-4-pro", {"context": 1_050_000, "output": 128_000}),
+    ("gpt-5-5", {"context": 272_000, "output": 128_000}),
+    ("gpt-5-4-mini", {"context": 400_000, "output": 128_000}),
+    ("gpt-5-4-nano", {"context": 400_000, "output": 128_000}),
+    ("gpt-5-4", {"context": 272_000, "output": 128_000}),
+    ("gpt-5-3-codex-spark", {"context": 128_000, "output": 32_000}),
+    ("gpt-5", {"context": 400_000, "output": 128_000}),
+    ("gpt-4-1", {"context": 1_047_576, "output": 32_768}),
+    ("gpt-4o", {"context": 128_000, "output": 16_384}),
+)
+_GPT_FALLBACK_LIMITS = {"context": 128_000, "output": 16_384}
+
+
+def gpt_model_token_limits(model_id: str) -> dict[str, int]:
+    """``{"context": ..., "output": ...}`` for a GPT model, else a conservative 128K/16K."""
+    name = canonical_model_name(model_id)
+    for family, limits in _GPT_TOKEN_LIMITS:
+        if name == family or name.startswith(f"{family}-"):
+            return dict(limits)
+    return dict(_GPT_FALLBACK_LIMITS)
+
+
+# Gemini limits. The gateway's model listing has no Gemini rows, so these come from Pi 1.10.0's
+# built-in catalog for its `google` provider (the Gemini API dialect the gateway route speaks) and
+# are unverified on the gateway. Text models from 2.5 on share a 1M context and 64K output;
+# Gemini 4 Argon and Carbon are listed with a 32K output there (64K on Pi's Vertex provider, so
+# 32K is the safe value). Image-generation variants (`-image`) have a 64K context and 32K output.
+# Older and unrecognised Gemini ids get a conservative 128K/8K instead of the 1M window.
+_GEMINI_TEXT_LIMITS = {"context": 1_048_576, "output": 65_536}
+_GEMINI_IMAGE_LIMITS = {"context": 65_536, "output": 32_768}
+_GEMINI_FALLBACK_LIMITS = {"context": 128_000, "output": 8_192}
+_GEMINI_32K_OUTPUT_MODELS = ("gemini-4-argon", "gemini-4-carbon")
+_GEMINI_VERSION_PATTERN = re.compile(r"^gemini-(\d+)(?:-(\d+))?(?:-|$)")
+
+
+def gemini_model_token_limits(model_id: str) -> dict[str, int]:
+    """``{"context": ..., "output": ...}`` for a Gemini model."""
+    name = canonical_model_name(model_id)
+    if "image" in name.split("-"):
+        return dict(_GEMINI_IMAGE_LIMITS)
+    version = _GEMINI_VERSION_PATTERN.match(name)
+    if version is None or (int(version.group(1)), int(version.group(2) or 0)) < (2, 5):
+        return dict(_GEMINI_FALLBACK_LIMITS)
+    if any(name == key or name.startswith(f"{key}-") for key in _GEMINI_32K_OUTPUT_MODELS):
+        return {**_GEMINI_TEXT_LIMITS, "output": 32_768}
+    return dict(_GEMINI_TEXT_LIMITS)
+
+
 @dataclass(frozen=True)
 class ModelServiceEntry:
     """One Unity Catalog model service and the API types it advertises.
