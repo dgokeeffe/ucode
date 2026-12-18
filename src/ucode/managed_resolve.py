@@ -212,10 +212,10 @@ def managed_unservable_models(managed: dict, tool: str) -> list[str]:
     """The models the manifest names for ``tool`` when it has no provider to serve any of them.
 
     Only non-empty when *every* named model is unservable, which is when the translation yields
-    nothing, so the caller can say why the admin's list had no effect. opencode and kilo leave out
-    gpt-oss and pi has no OSS provider, so each can be handed a valid model FQN it cannot route,
-    and copilot serves only Claude and GPT. For Kilo and OpenCode the developer's own Databricks
-    models are then denied by the machine-wide allow-list when installed, not left usable.
+    nothing, so the caller can say why the admin's list had no effect. OpenCode and Kilo
+    leave out gpt-oss. Pi skips OSS and Claude older than 4.5. Copilot serves only Claude and
+    GPT. For Kilo and OpenCode the installed machine-wide allow-list also denies access to
+    the developer's own Databricks models.
     """
     if tool == "copilot":
         from ucode.agents.copilot import classify_copilot_model
@@ -227,15 +227,12 @@ def managed_unservable_models(managed: dict, tool: str) -> list[str]:
     models = _manifest_models(managed, tool)
     if not isinstance(models, list):
         return []
-    servable = (
-        _bucket_by_provider(models)
-        if tool in ("opencode", "kilo")
-        else [
-            m
-            for m in models
-            if classify_model_family(m) in (*ANTHROPIC_FAMILIES, "codex", "gemini")
-        ]
-    )
+    if tool in ("opencode", "kilo"):
+        servable = _bucket_by_provider(models)
+    else:
+        from ucode.agents.pi import serves_pi_model
+
+        servable = [m for m in models if serves_pi_model(m)]
     return [] if servable else models
 
 
