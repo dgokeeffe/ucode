@@ -16,10 +16,17 @@ Per-provider `compat` flags work around fields the gateway translators reject:
   sends the legacy `anthropic-beta: fine-grained-tool-streaming-...` header
   instead, which the gateway accepts.
 
+Gateway model ids are not in Pi's built-in catalog, so a bare `{"id": ...}`
+entry gets Pi's custom-model defaults: no thinking, text-only input, a 128K
+context and 16K output. Each entry therefore declares its limits, image input,
+reasoning and a `thinkingLevelMap` of the levels the model accepts. Claude
+limits are `claude_token_limits`, the name-based limits Copilot also uses.
+
 OSS / Databricks-foundation models (Llama, Qwen, etc.) are not exposed via
 pi today — they live behind /ai-gateway/mlflow/v1 with per-model
 `max_tokens` caps that pi has no global way to honor without per-model
-config we don't currently maintain.
+config we don't currently maintain. gpt-oss is bucketed with the GPT models by
+name and keeps a bare entry on the Responses provider.
 
 Each provider's `apiKey` is pi's `!command` config value rather than a baked
 bearer, so pi mints one per request via `ug auth-token` and nothing that
@@ -35,6 +42,7 @@ import shlex
 import signal
 
 from ucode import metrics
+from ucode.agents.copilot import claude_token_limits
 from ucode.config_io import (
     APP_DIR,
     ToolSpec,
@@ -49,9 +57,12 @@ from ucode.databricks import (
     ANTHROPIC_FAMILIES,
     build_auth_token_argv,
     build_pi_base_urls,
+    canonical_model_name,
     classify_model_family,
     claude_version,
+    gemini_model_token_limits,
     get_databricks_token,
+    gpt_model_token_limits,
 )
 from ucode.os_compatibility import subprocess_cross_os
 from ucode.state import mark_tool_managed, save_state
@@ -99,6 +110,237 @@ def _serves_claude_model(model_id: str) -> bool:
     # A Claude id without a version (a custom endpoint name) is assumed current.
     parsed = claude_version(model_id)
     return parsed is None or parsed[1] >= _MIN_CLAUDE_VERSION
+
+
+# Pi levels a `thinkingLevelMap` can name (Pi's models-configuration doc): a string is the value
+# sent to the provider and `None` hides the level. A level left out uses the provider's default
+# value for `off` through `high`, and is not offered for `xhigh` and `max`. Pi moves a request
+# for a hidden level to an offered one, so it never sends a value the model rejects.
+ThinkingLevelMap = dict[str, str | None]
+
+# Image handling Pi applies to a model that declares image input. `images.resize` is what bounds
+# a request today: Pi encodes each image once, when it enters the history, and its default cap of
+# 4.5 MiB base64 per image lets a session of screenshots grow into tens of megabytes. The 768 KiB
+# cap makes Pi downscale or JPEG-compress dense images instead. `maxRequestBytes` is advisory: Pi
+# 1.10.0 records it but does not yet rewrite or reject history based on it (Pi's docs/models.md).
+# Its value is the request-body limit Unity Gateway is believed to enforce (32 MiB); that figure
+# is not documented in this repo.
+_GATEWAY_MAX_REQUEST_BYTES = 32 * 1024 * 1024
+_IMAGE_INPUT_LIMITS: dict[str, object] = {
+    "maxRequestBytes": _GATEWAY_MAX_REQUEST_BYTES,
+    "images": {
+        "resize": {
+            "maxWidth": 2000,
+            "maxHeight": 2000,
+            "maxBytes": 768 * 1024,
+            "jpegQuality": 80,
+        }
+    },
+}
+
+
+def _claude_thinking_level_map(model_id: str) -> ThinkingLevelMap | None:
+    """Levels for Claude models that need adaptive thinking, else None (budget thinking).
+
+    Follows the Databricks reasoning-models doc, then Pi's catalog for undocumented models.
+    Opus/Sonnet 4.6+, Fable 5+ and Haiku 5.5+ take adaptive thinking (Haiku 5.5 rejects budget
+    thinking with HTTP 400). Opus/Sonnet 5.5 and Fable can't turn thinking off; Opus/Sonnet 5.5
+    and Haiku 5.5 have no `minimal`. The gateway accepts `xhigh` and `max` for Haiku 5.5 and
+    Fable 5.2 (checked on Pi 1.10.0).
+    """
+    parsed = claude_version(model_id)
+    if parsed is None:
+        return None
+    family, version = parsed
+    if family in ("opus", "sonnet") and version >= (4, 6):
+        xhigh = {(4, 7), (4, 8), (5, 0), (5, 5)} if family == "opus" else {(5, 0), (5, 5)}
+        level_map: ThinkingLevelMap = {"max": "max"}
+        if version in xhigh:
+            level_map["xhigh"] = "xhigh"
+        if version == (5, 5):
+            level_map.update(off=None, minimal=None)
+        return level_map
+    if family == "fable" and version >= (5, 0):
+        return {"off": None, "xhigh": "xhigh", "max": "max"}
+    if family == "haiku" and version >= (5, 5):
+        return {"minimal": None, "xhigh": "xhigh", "max": "max"}
+    return None
+
+
+def _claude_token_limits(model_id: str) -> tuple[int, int]:
+    """``(contextWindow, maxTokens)`` for a Claude entry.
+
+    Name-based limits shared with Copilot: their windows match what the gateway's Anthropic
+    listing reports, and they cost no request at launch. A variant id
+    (`claude-sonnet-4-6-thinking`, `claude-fable-5-fast`) is looked up by its family and version,
+    the same reading the thinking levels use; `claude_token_limits` alone doesn't recognise the
+    suffix and would give the 200K/32K fallback."""
+    parsed = claude_version(model_id)
+    if parsed is not None:
+        family, (major, minor) = parsed
+        base = f"claude-{family}-{major}-{minor}" if minor else f"claude-{family}-{major}"
+        limits = claude_token_limits(base)
+        if limits is not None:
+            return limits
+    return claude_token_limits(model_id) or (200_000, 32_000)
+
+
+def _claude_model_entry(model_id: str) -> dict:
+    context, output = _claude_token_limits(model_id)
+    entry: dict = {
+        "id": model_id,
+        "reasoning": True,
+        "input": ["text", "image"],
+        "inputLimits": _IMAGE_INPUT_LIMITS,
+        "contextWindow": context,
+        "maxTokens": output,
+    }
+    level_map = _claude_thinking_level_map(model_id)
+    if level_map is not None:
+        # No `supportsMidConvoEffort`, which Pi's own catalog sets for the Claude 5.5 models,
+        # Opus 5 and Fable 5.1/5.2 on the direct Anthropic route. With it Pi sends per-message
+        # effort and `thinking.block_binding: drop_block`, and the gateway rejects both with HTTP
+        # 400 ("Extra inputs are not permitted") on every model checked, Fable 5.2 included
+        # (Pi 1.8.0 and 1.10.0). Without it a replayed thinking block may fail its signature
+        # check once a session's prefix changes (after compaction, say); that is not verified.
+        entry["compat"] = {"forceAdaptiveThinking": True}
+        entry["thinkingLevelMap"] = level_map
+    return entry
+
+
+_GPT_SOL_TERRA_LUNA = tuple(
+    f"gpt-{version}-{tier}" for version in ("6", "6-1", "5-6") for tier in ("sol", "terra", "luna")
+)
+
+
+# The original GPT-5 models, the only ones that accept `minimal`. Other GPT-5 ids without a
+# documented map (plain GPT-5.6, GPT-5 Codex, later releases) get limits only.
+_ORIGINAL_GPT_5 = frozenset({"gpt-5", "gpt-5-mini", "gpt-5-nano"})
+
+
+def _is_gpt_variant(name: str, *keys: str) -> bool:
+    """Whether ``name`` is one of ``keys`` or a `<key>-` variant, so `gpt-5-1` misses `gpt-5-10`."""
+    return any(name == key or name.startswith(f"{key}-") for key in keys)
+
+
+def _gpt_thinking_level_map(name: str) -> ThinkingLevelMap | None:
+    """Levels for a canonical GPT name, or None for a model Pi should send no reasoning.
+
+    Follows the Databricks reasoning-models doc. `off` maps to the Responses API's `none` only
+    where the model accepts it: `gpt-5`, `-mini`, `-nano` and the Pro models reject `none` with
+    HTTP 400, and without an `off` entry Pi sends `none` whenever thinking is off. No GPT model
+    accepts Pi's `minimal` except the original GPT-5 models.
+    """
+    # The gateway rejects `none` for the Astra models and for GPT-6.1 and 6.2 Sol with HTTP 400;
+    # GPT-6 Sol and GPT-6.1 Terra accept it.
+    if _is_gpt_variant(
+        name, "gpt-6-astra", "gpt-6-2-astra", "gpt-6-3-astra", "gpt-6-1-sol", "gpt-6-2-sol"
+    ):
+        return {"off": None, "minimal": None, "xhigh": "xhigh", "max": "max"}
+    if _is_gpt_variant(name, *_GPT_SOL_TERRA_LUNA):
+        return {"off": "none", "minimal": None, "xhigh": "xhigh", "max": "max"}
+    if _is_gpt_variant(name, "gpt-5-2-pro", "gpt-5-4-pro", "gpt-5-5-pro"):
+        return {"off": None, "minimal": None, "low": None, "xhigh": "xhigh"}
+    if _is_gpt_variant(name, "gpt-5-pro"):
+        return {"off": None, "minimal": None, "low": None, "medium": None}
+    if _is_gpt_variant(name, "gpt-5-3-codex-spark"):
+        return {"off": None, "minimal": None, "xhigh": "xhigh"}
+    if _is_gpt_variant(name, "gpt-5-2", "gpt-5-3", "gpt-5-4", "gpt-5-5"):
+        return {"off": "none", "minimal": None, "xhigh": "xhigh"}
+    if _is_gpt_variant(name, "gpt-5-1"):
+        return {"off": "none", "minimal": None}
+    if name in _ORIGINAL_GPT_5:
+        return {"off": None}
+    return None
+
+
+# GPT models that accept images but not reasoning settings (Pi's OpenAI catalog). Every GPT model
+# with a level map above accepts images too.
+_GPT_VISION_WITHOUT_REASONING = ("gpt-4o", "gpt-4-1")
+# Name segments of the GPT-4o audio, speech and realtime models, which share the `gpt-4o` prefix
+# but take no image input (`gpt-4o-transcribe`, `gpt-4o-mini-tts`, `gpt-4o-audio-preview`).
+_GPT_NON_VISION_SEGMENTS = frozenset({"audio", "transcribe", "tts", "realtime"})
+
+
+def _gpt_takes_images_without_reasoning(name: str) -> bool:
+    return _is_gpt_variant(
+        name, *_GPT_VISION_WITHOUT_REASONING
+    ) and _GPT_NON_VISION_SEGMENTS.isdisjoint(name.split("-"))
+
+
+def _gpt_model_entry(model_id: str) -> dict:
+    name = canonical_model_name(model_id)
+    if name.startswith("gpt-oss"):
+        # gpt-oss shares the GPT bucket by name but is an OSS model: keep its bare entry and
+        # Pi's defaults rather than claim GPT limits, reasoning or image input for it.
+        return {"id": model_id}
+    limits = gpt_model_token_limits(model_id)
+    entry: dict = {
+        "id": model_id,
+        "contextWindow": limits["context"],
+        "maxTokens": limits["output"],
+    }
+    level_map = _gpt_thinking_level_map(name)
+    if level_map is not None:
+        entry.update(reasoning=True, thinkingLevelMap=level_map)
+    if level_map is not None or _gpt_takes_images_without_reasoning(name):
+        entry.update(input=["text", "image"], inputLimits=_IMAGE_INPUT_LIMITS)
+    return entry
+
+
+# Gemini levels from the Databricks reasoning-models doc, then Pi's catalog for models the doc
+# doesn't list. A `None` value means reasoning with every Pi level through `high`. A key matches
+# its own name or a `<key>-` variant (`gemini-3-1-pro-preview`), most specific key first. Models
+# with no key, and image-generation variants, get limits only, so Pi sends no thinking config.
+_GEMINI_THINKING_LEVEL_MAPS: dict[str, ThinkingLevelMap | None] = {
+    # The Gemini 4 models always reason: the gateway rejects `minimal` and a thinking budget (Pi's
+    # off path) with HTTP 400. Neon also accepts `xhigh`; Carbon rejects it.
+    "gemini-4-argon": {"off": None, "minimal": None},
+    "gemini-4-carbon": {"off": None, "minimal": None},
+    "gemini-4-neon": {"off": None, "minimal": None, "xhigh": "xhigh"},
+    # From Pi's catalog, unverified: not on the workspace these were checked on. Pi's catalog
+    # also maps `xhigh`, left out until the gateway is seen to accept it.
+    "gemini-4-hydrogen": {"off": None, "minimal": None},
+    # Pi's catalog hides `off` for 3.7 and 3.8 Flash, but the gateway accepts it.
+    "gemini-3-8-flash": {"minimal": None},
+    "gemini-3-7-flash": {"minimal": None},
+    "gemini-3-6-flash": {"off": None},
+    "gemini-3-5-flash": {"off": None},
+    "gemini-3-5-flash-lite": {"off": None},
+    "gemini-3-1-flash-lite": {"off": None},
+    "gemini-3-flash": {"off": None},
+    # The doc lists `minimal` for 3.1 Pro, but the gateway rejects it with HTTP 400.
+    "gemini-3-1-pro": {"off": None, "minimal": None},
+    "gemini-2-5-pro": None,
+    "gemini-2-5-flash": None,
+    "gemini-2-5-flash-lite": None,
+}
+_GEMINI_THINKING_KEYS = sorted(_GEMINI_THINKING_LEVEL_MAPS, key=len, reverse=True)
+
+
+def _gemini_thinking_key(name: str) -> str | None:
+    """The `_GEMINI_THINKING_LEVEL_MAPS` key for a canonical Gemini name, or None."""
+    if "image" in name.split("-"):
+        return None
+    return next(
+        (key for key in _GEMINI_THINKING_KEYS if name == key or name.startswith(f"{key}-")), None
+    )
+
+
+def _gemini_model_entry(model_id: str) -> dict:
+    limits = gemini_model_token_limits(model_id)
+    entry: dict = {
+        "id": model_id,
+        "contextWindow": limits["context"],
+        "maxTokens": limits["output"],
+    }
+    key = _gemini_thinking_key(canonical_model_name(model_id))
+    if key is not None:
+        entry.update(reasoning=True, input=["text", "image"], inputLimits=_IMAGE_INPUT_LIMITS)
+        level_map = _GEMINI_THINKING_LEVEL_MAPS[key]
+        if level_map is not None:
+            entry["thinkingLevelMap"] = dict(level_map)
+    return entry
 
 
 def _resolve_model_selector(
@@ -162,7 +404,7 @@ def render_overlay(
             # the legacy beta header instead when this is false.
             "compat": {"supportsEagerToolInputStreaming": False},
             "headers": ua_headers,
-            "models": [{"id": m} for m in claude_ids],
+            "models": [_claude_model_entry(m) for m in claude_ids],
         }
         keys.append(["providers", "databricks-claude"])
     if codex_models:
@@ -172,7 +414,7 @@ def render_overlay(
             "apiKey": api_key,
             "authHeader": True,
             "headers": ua_headers,
-            "models": [{"id": m} for m in codex_models],
+            "models": [_gpt_model_entry(m) for m in codex_models],
         }
         keys.append(["providers", "databricks-openai"])
     if gemini_models:
@@ -182,7 +424,7 @@ def render_overlay(
             "apiKey": api_key,
             "authHeader": True,
             "headers": ua_headers,
-            "models": [{"id": m} for m in gemini_models],
+            "models": [_gemini_model_entry(m) for m in gemini_models],
         }
         keys.append(["providers", "databricks-gemini"])
     overlay: dict = {

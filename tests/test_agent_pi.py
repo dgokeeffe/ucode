@@ -896,3 +896,358 @@ class TestExcludedSelectedModel:
             "databricks-openai/gpt-5"
         )
         warn.assert_not_called()
+
+
+# Pi thinking levels each gateway model accepts, from the Databricks reasoning-models doc and then
+# Pi's catalog for undocumented models: {Pi level: value sent}. A level absent here is hidden.
+_PI_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+_BUDGET = {"off": "off", "minimal": "minimal", "low": "low", "medium": "medium", "high": "high"}
+_ADAPTIVE_MAX = {**_BUDGET, "max": "max"}
+_ADAPTIVE_XHIGH_MAX = {**_ADAPTIVE_MAX, "xhigh": "xhigh"}
+_NO_OFF_NO_MINIMAL = {"low": "low", "medium": "medium", "high": "high"}
+_NONE_THROUGH_XHIGH = {"off": "none", **_NO_OFF_NO_MINIMAL, "xhigh": "xhigh"}
+_DOCUMENTED_LEVELS = {
+    "claude-sonnet-4-5": _BUDGET,
+    "claude-opus-4-5": _BUDGET,
+    "claude-haiku-4-5": _BUDGET,
+    "claude-opus-4-6": _ADAPTIVE_MAX,
+    "claude-opus-4-7": _ADAPTIVE_XHIGH_MAX,
+    "claude-opus-4-8": _ADAPTIVE_XHIGH_MAX,
+    "claude-opus-5": _ADAPTIVE_XHIGH_MAX,
+    "claude-opus-5-5": {**_NO_OFF_NO_MINIMAL, "xhigh": "xhigh", "max": "max"},
+    "claude-sonnet-4-6": _ADAPTIVE_MAX,
+    "claude-sonnet-5": _ADAPTIVE_XHIGH_MAX,
+    "claude-sonnet-5-5": {**_NO_OFF_NO_MINIMAL, "xhigh": "xhigh", "max": "max"},
+    "claude-fable-5": {k: v for k, v in _ADAPTIVE_XHIGH_MAX.items() if k != "off"},
+    "claude-fable-5-1": {k: v for k, v in _ADAPTIVE_XHIGH_MAX.items() if k != "off"},
+    "claude-fable-5-2": {k: v for k, v in _ADAPTIVE_XHIGH_MAX.items() if k != "off"},
+    # The gateway accepts xhigh and max for Haiku 5.5.
+    "claude-haiku-5-5": {"off": "off", **_NO_OFF_NO_MINIMAL, "xhigh": "xhigh", "max": "max"},
+    # `none` is rejected by the original GPT-5 models, so off stays hidden there.
+    "gpt-5": {k: v for k, v in _BUDGET.items() if k != "off"},
+    "gpt-5-mini": {k: v for k, v in _BUDGET.items() if k != "off"},
+    "gpt-5-nano": {k: v for k, v in _BUDGET.items() if k != "off"},
+    "gpt-5-pro": {"high": "high"},
+    "gpt-5.1": {"off": "none", **_NO_OFF_NO_MINIMAL},
+    "gpt-5.2": _NONE_THROUGH_XHIGH,
+    "gpt-5.2-pro": {"medium": "medium", "high": "high", "xhigh": "xhigh"},
+    "gpt-5.3-codex": _NONE_THROUGH_XHIGH,
+    "gpt-5.3-codex-spark": {**_NO_OFF_NO_MINIMAL, "xhigh": "xhigh"},
+    "gpt-5.4": _NONE_THROUGH_XHIGH,
+    "gpt-5.4-mini": _NONE_THROUGH_XHIGH,
+    "gpt-5.4-nano": _NONE_THROUGH_XHIGH,
+    "gpt-5.4-pro": {"medium": "medium", "high": "high", "xhigh": "xhigh"},
+    "gpt-5.5": _NONE_THROUGH_XHIGH,
+    "gpt-5.5-pro": {"medium": "medium", "high": "high", "xhigh": "xhigh"},
+    "gpt-5.6-luna": {**_NONE_THROUGH_XHIGH, "max": "max"},
+    "gpt-5.6-sol": {**_NONE_THROUGH_XHIGH, "max": "max"},
+    "gpt-5.6-terra": {**_NONE_THROUGH_XHIGH, "max": "max"},
+    "gpt-6-astra": {**_NO_OFF_NO_MINIMAL, "xhigh": "xhigh", "max": "max"},
+    "gpt-6.2-astra": {**_NO_OFF_NO_MINIMAL, "xhigh": "xhigh", "max": "max"},
+    "gpt-6.3-astra": {**_NO_OFF_NO_MINIMAL, "xhigh": "xhigh", "max": "max"},
+    "gpt-6.2-sol": {**_NO_OFF_NO_MINIMAL, "xhigh": "xhigh", "max": "max"},
+    "gpt-6-luna": {**_NONE_THROUGH_XHIGH, "max": "max"},
+    "gpt-6-sol": {**_NONE_THROUGH_XHIGH, "max": "max"},
+    # The gateway rejects `none` for 6.1 Sol but not for 6 Sol or 6.1 Terra.
+    "gpt-6.1-sol": {**_NO_OFF_NO_MINIMAL, "xhigh": "xhigh", "max": "max"},
+    "gpt-6.1-terra": {**_NONE_THROUGH_XHIGH, "max": "max"},
+    "gemini-4-argon": _NO_OFF_NO_MINIMAL,
+    "gemini-4-carbon": _NO_OFF_NO_MINIMAL,
+    "gemini-4-hydrogen": _NO_OFF_NO_MINIMAL,
+    "gemini-4-neon": {**_NO_OFF_NO_MINIMAL, "xhigh": "xhigh"},
+    "gemini-3-8-flash": {"off": "off", **_NO_OFF_NO_MINIMAL},
+    "gemini-3-7-flash": {"off": "off", **_NO_OFF_NO_MINIMAL},
+    "gemini-3-6-flash": {k: v for k, v in _BUDGET.items() if k != "off"},
+    "gemini-3-5-flash": {k: v for k, v in _BUDGET.items() if k != "off"},
+    "gemini-3-5-flash-lite": {k: v for k, v in _BUDGET.items() if k != "off"},
+    "gemini-3-1-flash-lite": {k: v for k, v in _BUDGET.items() if k != "off"},
+    "gemini-3-flash": {k: v for k, v in _BUDGET.items() if k != "off"},
+    # The doc lists minimal for 3.1 Pro, but the gateway rejects it.
+    "gemini-3-1-pro": _NO_OFF_NO_MINIMAL,
+    "gemini-2-5-pro": _BUDGET,
+}
+
+
+def _effective_levels(level_map: dict | None) -> dict[str, object]:
+    """The levels a thinkingLevelMap offers, as Pi documents it: a string is the value sent, a
+    `None` value hides the level, and a level left out is offered with the provider's default
+    value through `high` (shown here as the level's own name) and hidden for `xhigh`/`max`."""
+    level_map = level_map or {}
+    resolved: dict[str, object] = {}
+    for level in _PI_LEVELS:
+        if level in level_map:
+            if level_map[level] is not None:
+                resolved[level] = level_map[level]
+        elif level not in ("xhigh", "max"):
+            resolved[level] = level
+    return resolved
+
+
+def _entry(model_id: str) -> dict:
+    """The models.json entry Pi gets for one gateway model."""
+    if "claude-" in model_id:
+        overlay, _ = _overlay(model_id, claude_models={"opus": model_id})
+        provider = "databricks-claude"
+    elif "gemini-" in model_id:
+        overlay, _ = _overlay(model_id, gemini_models=[model_id])
+        provider = "databricks-gemini"
+    else:
+        overlay, _ = _overlay(model_id, codex_models=[model_id])
+        provider = "databricks-openai"
+    (entry,) = overlay["providers"][provider]["models"]
+    return entry
+
+
+class TestModelEntries:
+    """Gateway ids aren't in Pi's catalog, so each entry declares what Pi would otherwise default
+    to 128K/16K, text-only and no thinking."""
+
+    @pytest.mark.parametrize("vendor_id", sorted(_DOCUMENTED_LEVELS))
+    @pytest.mark.parametrize("prefix", ["system.ai.", "databricks-"])
+    def test_thinking_levels_match_the_documented_levels(self, vendor_id, prefix):
+        entry = _entry(prefix + vendor_id.replace(".", "-"))
+
+        assert entry["reasoning"] is True
+        assert _effective_levels(entry.get("thinkingLevelMap")) == _DOCUMENTED_LEVELS[vendor_id]
+
+    @pytest.mark.parametrize(
+        ("model_id", "context", "output"),
+        [
+            ("system.ai.claude-opus-5-5", 1_000_000, 128_000),
+            ("system.ai.claude-sonnet-4-6", 1_000_000, 128_000),
+            ("system.ai.claude-haiku-5-5", 1_000_000, 128_000),
+            ("system.ai.claude-fable-5-1", 1_000_000, 128_000),
+            ("system.ai.claude-sonnet-4-5", 200_000, 32_000),
+            # A variant id keeps its model's limits, as it keeps its thinking levels.
+            ("system.ai.claude-sonnet-4-6-thinking", 1_000_000, 128_000),
+            ("system.ai.claude-opus-4-7-thinking", 1_000_000, 128_000),
+            ("system.ai.claude-fable-5-fast", 1_000_000, 128_000),
+            ("system.ai.claude-sonnet-4-5-thinking", 200_000, 32_000),
+            ("system.ai.gpt-6-sol", 1_050_000, 128_000),
+            ("system.ai.gpt-6-1-sol", 1_050_000, 128_000),
+            ("system.ai.gpt-6-3-astra", 1_050_000, 128_000),
+            ("system.ai.gpt-6-luna", 1_050_000, 128_000),
+            ("system.ai.gpt-5-6-terra", 1_050_000, 128_000),
+            ("system.ai.gpt-5-5-pro", 1_050_000, 128_000),
+            ("system.ai.gpt-5-5", 272_000, 128_000),
+            ("system.ai.gpt-5-4-mini", 400_000, 128_000),
+            ("system.ai.gpt-5", 400_000, 128_000),
+            ("system.ai.gemini-3-1-pro", 1_048_576, 65_536),
+            ("system.ai.gemini-3-1-pro-preview", 1_048_576, 65_536),
+            ("system.ai.gemini-4-neon", 1_048_576, 65_536),
+            ("system.ai.gemini-4-argon", 1_048_576, 32_768),
+            ("system.ai.gemini-4-carbon", 1_048_576, 32_768),
+            ("system.ai.gemini-2-0-flash", 128_000, 8_192),
+            ("system.ai.gemini-3-pro-image", 65_536, 32_768),
+        ],
+    )
+    def test_limits_are_model_specific(self, model_id, context, output):
+        entry = _entry(model_id)
+
+        assert (entry["contextWindow"], entry["maxTokens"]) == (context, output)
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "system.ai.claude-opus-5-5",
+            "system.ai.gpt-6-sol",
+            "system.ai.gpt-5",
+            "system.ai.gemini-4-argon",
+        ],
+    )
+    def test_image_input_carries_the_gateway_request_cap(self, model_id):
+        entry = _entry(model_id)
+
+        assert entry["input"] == ["text", "image"]
+        assert entry["inputLimits"] == {
+            "maxRequestBytes": 32 * 1024 * 1024,
+            "images": {
+                "resize": {
+                    "maxWidth": 2000,
+                    "maxHeight": 2000,
+                    "maxBytes": 768 * 1024,
+                    "jpegQuality": 80,
+                }
+            },
+        }
+
+    @pytest.mark.parametrize(
+        "model_id",
+        ["system.ai.gpt-4o", "system.ai.gpt-4o-mini", "system.ai.gpt-4-1", "gpt-4.1-nano"],
+    )
+    def test_vision_gpt_models_without_reasoning_take_images(self, model_id):
+        entry = _entry(model_id)
+
+        assert entry["input"] == ["text", "image"]
+        assert entry["inputLimits"]["maxRequestBytes"] == 32 * 1024 * 1024
+        assert "reasoning" not in entry
+        assert "thinkingLevelMap" not in entry
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "system.ai.gpt-4o-transcribe",
+            "system.ai.gpt-4o-mini-transcribe",
+            "system.ai.gpt-4o-mini-tts",
+            "system.ai.gpt-4o-audio-preview",
+            "system.ai.gpt-4o-realtime-preview",
+            # A longer name must not match the `gpt-4o` key by prefix alone.
+            "system.ai.gpt-4omni",
+        ],
+    )
+    def test_audio_and_lookalike_gpt_4o_models_stay_text_only(self, model_id):
+        assert "input" not in _entry(model_id)
+        assert "inputLimits" not in _entry(model_id)
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "system.ai.gemini-4-carbon",
+            "system.ai.gemini-4-neon",
+            "system.ai.gemini-4-hydrogen",
+            # A suffixed id takes its family's treatment.
+            "system.ai.gemini-3-8-flash-preview",
+        ],
+    )
+    def test_mapped_and_suffixed_gemini_models_take_images(self, model_id):
+        entry = _entry(model_id)
+
+        assert entry["input"] == ["text", "image"]
+        assert entry["inputLimits"]["images"]["resize"]["maxBytes"] == 768 * 1024
+
+    @pytest.mark.parametrize(
+        "model_id",
+        ["system.ai.gemini-3-pro-image", "system.ai.gemini-3-1-flash-image"],
+    )
+    def test_image_generation_gemini_models_declare_no_image_input(self, model_id):
+        assert "input" not in _entry(model_id)
+
+    def test_adaptive_claude_models_force_adaptive_thinking(self):
+        assert _entry("system.ai.claude-haiku-5-5")["compat"] == {"forceAdaptiveThinking": True}
+        assert "compat" not in _entry("system.ai.claude-sonnet-4-5")
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "system.ai.claude-fable-5",
+            "system.ai.claude-fable-5-1",
+            "system.ai.claude-fable-5-2",
+            "system.ai.claude-haiku-5-5",
+            "system.ai.claude-opus-5",
+            "system.ai.claude-opus-5-5",
+            "system.ai.claude-sonnet-5-5",
+            "system.ai.claude-sonnet-4-6",
+        ],
+    )
+    def test_claude_models_keep_request_level_effort(self, model_id):
+        # The gateway rejects the per-message effort and thinking binding the flag turns on.
+        assert _entry(model_id)["compat"] == {"forceAdaptiveThinking": True}
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "codex-mini",
+            "system.ai.gpt-6",
+            # Undocumented GPT-5 ids must not inherit the original GPT-5 `minimal` level.
+            "system.ai.gpt-5-6",
+            "gpt-5.6",
+            "system.ai.gpt-5-codex",
+            "system.ai.gpt-5-7",
+            # A later minor release must not match an earlier one's `gpt-5-1` / `gpt-5-2` key.
+            "system.ai.gpt-5-10",
+            "system.ai.gpt-5-20",
+        ],
+    )
+    def test_gpt_models_without_documented_levels_get_limits_only(self, model_id):
+        assert set(_entry(model_id)) == {"id", "contextWindow", "maxTokens"}
+
+    def test_gpt_oss_keeps_a_bare_entry(self):
+        # gpt-oss shares the GPT bucket by name but is not a GPT model: no GPT limits, reasoning
+        # or images.
+        assert _entry("system.ai.gpt-oss-120b") == {"id": "system.ai.gpt-oss-120b"}
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "system.ai.gemini-3-pro-image",
+            "system.ai.gemini-3-1-flash-image",
+            "system.ai.gemini-3-flash-image",
+            "system.ai.gemini-2-5-flash-image-preview",
+            "system.ai.gemini-5-future",
+        ],
+    )
+    def test_undocumented_and_image_generation_gemini_models_get_limits_only(self, model_id):
+        assert set(_entry(model_id)) == {"id", "contextWindow", "maxTokens"}
+
+    @pytest.mark.parametrize(
+        ("variant", "family"),
+        [
+            ("system.ai.gemini-3-1-pro-preview", "system.ai.gemini-3-1-pro"),
+            ("system.ai.gemini-4-neon-latest", "system.ai.gemini-4-neon"),
+            # The longer key wins: Flash Lite is not a variant of Flash.
+            ("system.ai.gemini-2-5-flash-lite-preview", "system.ai.gemini-2-5-flash-lite"),
+        ],
+    )
+    def test_suffixed_gemini_ids_take_their_familys_levels(self, variant, family):
+        expected = {k: v for k, v in _entry(family).items() if k != "id"}
+
+        assert {k: v for k, v in _entry(variant).items() if k != "id"} == expected
+        assert _entry(variant)["reasoning"] is True
+
+    def test_a_later_gemini_minor_does_not_match_an_earlier_key(self):
+        assert set(_entry("system.ai.gemini-3-10-flash")) == {"id", "contextWindow", "maxTokens"}
+
+    def test_dotted_ids_resolve_like_dashed_ones(self):
+        assert _entry("gemini-3.8-flash")["thinkingLevelMap"] == {"minimal": None}
+        assert (
+            _entry("gpt-6.1-sol")["thinkingLevelMap"] == _entry("gpt-6-1-sol")["thinkingLevelMap"]
+        )
+        assert (
+            _entry("claude-opus-5.5")["thinkingLevelMap"]
+            == _entry("claude-opus-5-5")["thinkingLevelMap"]
+        )
+
+    def test_variant_claude_ids_keep_their_version_levels(self):
+        assert (
+            _entry("system.ai.claude-sonnet-4-6-thinking")["thinkingLevelMap"]
+            == (_entry("system.ai.claude-sonnet-4-6")["thinkingLevelMap"])
+        )
+        assert _entry("system.ai.claude-fable-5-fast")["compat"] == {"forceAdaptiveThinking": True}
+
+    def test_unversioned_claude_ids_reason_with_budget_thinking(self):
+        entry = _entry("test-claude-model")
+
+        assert entry["reasoning"] is True
+        assert "thinkingLevelMap" not in entry
+        assert "compat" not in entry
+        assert (entry["contextWindow"], entry["maxTokens"]) == (200_000, 32_000)
+
+
+class TestManagedModelEntries:
+    def test_managed_models_get_per_model_entries(self, tmp_path, monkeypatch):
+        TestWriteToolConfig()._setup(tmp_path, monkeypatch)
+        state = {
+            "workspace": WS,
+            "base_urls": {"pi": _base_urls()},
+            "pi_models": [
+                "system.ai.claude-opus-5-5",
+                "system.ai.gpt-5",
+                "system.ai.gemini-3-1-pro",
+            ],
+            "claude_models": {"opus": "shared-should-not-win"},
+        }
+
+        with patch("ucode.agents.pi.save_state"):
+            pi.write_tool_config(state, pi.default_model(state), token="tok")
+
+        providers = json.loads((tmp_path / "models.json").read_text())["providers"]
+        by_id = {m["id"]: m for p in providers.values() for m in p["models"]}
+        assert set(by_id) == {
+            "system.ai.claude-opus-5-5",
+            "system.ai.gpt-5",
+            "system.ai.gemini-3-1-pro",
+        }
+        assert by_id["system.ai.claude-opus-5-5"]["compat"] == {"forceAdaptiveThinking": True}
+        assert by_id["system.ai.claude-opus-5-5"]["contextWindow"] == 1_000_000
+        assert by_id["system.ai.gpt-5"]["thinkingLevelMap"] == {"off": None}
+        assert by_id["system.ai.gemini-3-1-pro"]["reasoning"] is True

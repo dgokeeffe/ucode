@@ -651,6 +651,86 @@ def _patch_gateway_flight_waiting(monkeypatch) -> threading.Event:
     return waiting
 
 
+class TestCanonicalModelName:
+    @pytest.mark.parametrize(
+        ("model_id", "expected"),
+        [
+            ("system.ai.gpt-5.5", "gpt-5-5"),
+            ("gpt-6.1-sol", "gpt-6-1-sol"),
+            ("databricks-gemini-3-1-pro", "gemini-3-1-pro"),
+            ("system.ai.claude-opus-4-8[1m]", "claude-opus-4-8"),
+        ],
+    )
+    def test_strips_prefixes_and_dashes_versions(self, model_id, expected):
+        assert db_mod.canonical_model_name(model_id) == expected
+
+
+class TestGptModelTokenLimits:
+    @pytest.mark.parametrize(
+        ("model_id", "context", "output"),
+        [
+            ("system.ai.gpt-6-sol", 1_050_000, 128_000),
+            ("system.ai.gpt-6-1-terra", 1_050_000, 128_000),
+            # A new GPT-6 variant inherits the family's window.
+            ("system.ai.gpt-6-nova", 1_050_000, 128_000),
+            ("system.ai.gpt-5-6-luna", 1_050_000, 128_000),
+            ("gpt-5.5-pro", 1_050_000, 128_000),
+            ("system.ai.gpt-5-5", 272_000, 128_000),
+            ("system.ai.gpt-5-4", 272_000, 128_000),
+            ("system.ai.gpt-5-4-nano", 400_000, 128_000),
+            ("databricks-gpt-5-mini", 400_000, 128_000),
+            ("system.ai.gpt-5-3-codex", 400_000, 128_000),
+            # Spark is a smaller model than the rest of GPT-5.3 Codex.
+            ("system.ai.gpt-5-3-codex-spark", 128_000, 32_000),
+            ("system.ai.gpt-4o", 128_000, 16_384),
+        ],
+    )
+    def test_limits_are_model_specific(self, model_id, context, output):
+        assert db_mod.gpt_model_token_limits(model_id) == {"context": context, "output": output}
+
+    def test_unknown_model_gets_the_conservative_fallback(self):
+        assert db_mod.gpt_model_token_limits("codex-mini") == {"context": 128_000, "output": 16_384}
+
+
+class TestGeminiModelTokenLimits:
+    @pytest.mark.parametrize(
+        ("model_id", "context", "output"),
+        [
+            ("system.ai.gemini-3-1-pro", 1_048_576, 65_536),
+            ("system.ai.gemini-3-1-pro-preview", 1_048_576, 65_536),
+            ("gemini-3.8-flash", 1_048_576, 65_536),
+            ("system.ai.gemini-2-5-flash-lite", 1_048_576, 65_536),
+            ("system.ai.gemini-4-neon", 1_048_576, 65_536),
+            ("system.ai.gemini-4-hydrogen", 1_048_576, 65_536),
+            # Pi's catalog lists a 32K output for Argon and Carbon on the Gemini API.
+            ("system.ai.gemini-4-argon", 1_048_576, 32_768),
+            ("system.ai.gemini-4-carbon", 1_048_576, 32_768),
+            ("system.ai.gemini-4-carbon-preview", 1_048_576, 32_768),
+            # A newer release is assumed to keep the 2.5+ window.
+            ("system.ai.gemini-5-future", 1_048_576, 65_536),
+        ],
+    )
+    def test_text_models_from_2_5_on(self, model_id, context, output):
+        assert db_mod.gemini_model_token_limits(model_id) == {"context": context, "output": output}
+
+    @pytest.mark.parametrize(
+        "model_id",
+        ["system.ai.gemini-3-1-flash-image", "system.ai.gemini-2-5-flash-image-preview"],
+    )
+    def test_image_generation_models_get_the_smaller_window(self, model_id):
+        assert db_mod.gemini_model_token_limits(model_id) == {
+            "context": 65_536,
+            "output": 32_768,
+        }
+
+    @pytest.mark.parametrize(
+        "model_id",
+        ["system.ai.gemini-2-0-flash", "gemini-1.5-pro", "gemini-pro", "my-gemini-service"],
+    )
+    def test_older_and_unrecognised_models_get_the_conservative_fallback(self, model_id):
+        assert db_mod.gemini_model_token_limits(model_id) == {"context": 128_000, "output": 8_192}
+
+
 class TestClaudeModelName:
     @pytest.mark.parametrize(
         ("model_id", "expected"),
