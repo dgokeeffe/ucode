@@ -2479,60 +2479,52 @@ Pi's token-command tests in `test_agent_pi.py` exercise Windows executable paths
 through POSIX parsing, including spaces, apostrophes, profile names, and PAT mode.
 They do not launch Pi or Git Bash on Windows.
 
-Pi's Gemini environment tests in `test_agent_pi.py` cover turning off an inherited
-`GOOGLE_GENAI_USE_VERTEXAI` or `GOOGLE_GENAI_USE_ENTERPRISE` switch: only with the Gemini
-provider `write_tool_config` renders, with a warning whenever a switch is rewritten, and with
-the Google Cloud project and unset or off switches left alone. They do not send a Gemini
-request through Pi.
+Pi's Gemini tests in `test_agent_pi.py` check that ug turns off inherited
+`GOOGLE_GENAI_USE_VERTEXAI` and `GOOGLE_GENAI_USE_ENTERPRISE` switches only when it
+writes a Gemini provider. They check the warning and preservation of the Google Cloud
+project and switches already off. They do not send a Gemini request.
 
-Pi's model-exclusion tests in `test_agent_pi.py` pin that Claude older than 4.5 is left out of
-the providers, the default model and managed `pi_models` (legacy `claude-3-7-sonnet` names
-included), and that an excluded selected model falls back to the default with a warning.
-`test_databricks.py` covers Claude version parsing. These render `models.json` only; they do
-not establish that the gateway rejects those models.
+Pi's model tests in `test_agent_pi.py` check the generated `models.json`, including
+image support, inline image limits, context windows, output limits and thinking levels.
+They cover the following cases.
 
-Pi's model-entry tests in `test_agent_pi.py` pin each documented Claude, GPT, Gemini and
-MLflow model's thinking levels, per-model limits, image input and inline-image limits, the
-exclusion of pre-4.5 Claude (legacy `claude-3-7-sonnet` names included), and the move of
-gpt-oss from the Responses provider to the MLflow provider (providers, selector, default model
-and managed `pi_models`). They also pin the MLflow provider's compat flags, its base URL for
-state saved without one, and the Vertex environment pinning, which applies only with the
-Gemini provider `write_tool_config` renders and warns whenever it rewrites an inherited switch.
-`test_databricks.py` covers the shared GPT, Gemini and MLflow limit tables and Claude version
-parsing; `test_cli.py` and `test_agents_init.py` cover Pi-only OSS discovery, availability (a
-provider to render, not only a default) and the status inventory of the models Pi serves.
-Selectors under a current or legacy ug provider prefix are pinned to re-resolve to the
-serving provider or fall back. These render `models.json` only; they do not establish that the gateway
-accepts the levels or limits, which was checked manually on Pi 1.5.0 for a subset.
+- Pi excludes Claude versions before 4.5, including legacy names, from its providers,
+  managed lists and defaults. A stale selection falls back with a warning. Claude 4.5
+  keeps budget thinking. Opus and Sonnet from 5.5 onward omit `off` and `minimal`.
+  Unrecognized Claude IDs keep their limits and image support without claiming reasoning.
+  Gemini 2.5 Pro and its variants omit `off`. Gemini 2.5 Flash keeps it.
+- Pi routes gpt-oss to MLflow, including when an old selector names another ug provider.
+  Tests cover the MLflow URL for saved workspaces, compatibility flags, defaults,
+  third-party selectors, and explicit and managed models with unfamiliar names.
+- Pi prefers Claude limits from the gateway's Anthropic listing and falls back to
+  name-based limits. `TestConfigureSharedStatePiModelLimits` in `test_cli.py` checks
+  that a failed refresh retains only the selected workspace's saved limits.
+  `test_databricks.py` covers Claude version parsing and the GPT, Gemini and MLflow
+  limit tables. These tests cannot establish acceptance of a 1M-token request.
 
-Capability discovery is covered by `TestDiscoverModelServicesByApiTypes` and its neighbours in
-`test_databricks.py`: listings shaped like the live UC model-services response put models that list
-`openai/v1/responses` (GPT first, then Grok) in `codex_models`, Gemini-API models in `gemini_models`,
-and other tool-calling MLflow chat models (GLM, Kimi, DeepSeek, gpt-oss, Qwen, Llama, Gemma) in
-`oss_models`. Embedding, non-chat and `function_calling: false` services are dropped, and services
-that list no API types fall back to names. The consumers are pinned too: Codex smart routing
-(`test_codex_routing.py`), managed model options (`test_managed_setup.py`), OpenCode/Kilo and the
-saved Claude version list (`test_cli.py`), and Claude's web-search model (`test_agent_claude.py`)
-keep GPT first and leave Grok, gpt-oss, Qwen, Llama and Gemma out where those agents can't use
-them. `test_agent_pi.py` pins Grok's and Qwen 3.5's levels, the new MLflow limits, and every listed
-Claude version in Pi's picker; it and `test_managed_resolve.py` also pin managed `pi_models` lists
-that name gpt-oss, Qwen, Llama or Gemma (bucketing, default and unservable warnings), and a
-discovered model with an unfamiliar name keeps discovery's bucket as an explicit model, in a
-managed list and as a managed list's only model. Explicit
-`function_calling: false` and embedding names are excluded even by the name fallback. These are
-component checks with stubbed listings, not live discovery.
+`TestDiscoverModelServicesByApiTypes` in `test_databricks.py` uses stubbed Unity Catalog
+listings. It checks that Responses models include GPT before Grok, that Gemini models
+use the Gemini API, and that other tool-capable MLflow chat models include GLM, Kimi,
+DeepSeek, gpt-oss, Qwen, Llama and Gemma. Services with no API types fall back to
+their names. After a UC scope error, the gateway listing can omit a known family's
+usual chat route. The tests check that discovery keeps that family on its usual route,
+uses advertised routes for unfamiliar models and excludes embedding, reranking and
+tool-disabled services. Separate logins at the same workspace get separate listings.
 
-`test_agent_pi.py` also checks that the Claude provider sets `sendSessionAffinityHeaders` and
-that Pi's launch environment defaults `PI_CACHE_RETENTION` to `long`, keeping a caller's value,
-and that gpt-oss opts out through the MLflow provider's `supportsLongCacheRetention: false`.
-They do not check the headers or cache fields Pi sends, or whether the gateway honors them.
+`test_cli.py` and `test_agents_init.py` cover Pi-only OSS discovery, availability,
+the launch default and the full list of eligible Claude versions. The status tests
+check that a saved custom OAuth profile supplies both the current listing and the
+managed configuration without overwriting saved state. `test_managed_resolve.py`
+and `test_agent_pi.py` cover managed lists with several versions, a single unfamiliar
+model, an unavailable default or no usable models. Tests for Codex routing, managed
+setup, OpenCode, Kilo and Claude web search check that these clients still select
+models they support.
 
-`test_agent_pi.py` also checks the `contextWindow` and `maxTokens` written for each
-Claude model in Pi's `models.json`: limits listed by the gateway's Anthropic route win,
-then the name-based ones. `TestConfigureSharedStatePiModelLimits` in `test_cli.py`
-checks that configure saves those listed limits per workspace and keeps the saved ones
-when the listing fails. Both use stubbed listings; they do not establish that Pi or the
-gateway accepts a 1M-token request.
+`test_agent_pi.py` checks that ug defaults `PI_CACHE_RETENTION` to `long` and honors
+the caller's override. `TestPiUserAgent` in `test_e2e_user_agent.py` runs the native Pi
+binary against a local HTTP server. It checks the user agent, Claude session affinity
+and one-hour cache TTL, GPT's 24-hour retention request and the absence of that field
+for gpt-oss on MLflow. The capture cannot verify cache hits or gateway routing.
 
 Shared native transcript parsing is checked by `test_integration_agent_helpers.py` and
 `test_integration_evidence.py`. These component checks protect existing journey evidence;

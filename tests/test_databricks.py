@@ -1166,10 +1166,10 @@ class TestDiscoverModelServices:
         entries, reason = db_mod.list_model_service_entries(WS, "token")
 
         assert reason is None
-        assert entries == [
-            db_mod.ModelServiceEntry("system.ai.claude-opus-4-8"),
-            db_mod.ModelServiceEntry("system.ai.glm-5-2"),
-            db_mod.ModelServiceEntry("system.ai.gpt-5", ("openai/v1/responses",)),
+        assert [(entry.id, entry.api_types, entry.function_calling) for entry in entries] == [
+            ("system.ai.claude-opus-4-8", (), None),
+            ("system.ai.glm-5-2", (), None),
+            ("system.ai.gpt-5", ("openai/v1/responses",), None),
         ]
         assert len(gateway_urls) == 1
         assert db_mod.cached_model_service_entries(WS, "token") == entries
@@ -7126,6 +7126,57 @@ class TestDiscoverModelServicesByApiTypes:
 
         assert (codex, gemini) == ([], [])
         assert oss == ["system.ai.gemini-chat-only", "system.ai.gpt-oss-20b"]
+
+    def test_gateway_fallback_keeps_known_families_and_discovers_new_chat_models(self, monkeypatch):
+        # The gateway's registry can omit the native route even for a known chat model.
+        models = [
+            {"query_name": "system.ai.claude-opus-5", "api_types": _MLFLOW_APIS},
+            {"query_name": "system.ai.gpt-5", "api_types": ["codex/v1/responses"]},
+            {"query_name": "system.ai.gemini-3-flash", "api_types": _MLFLOW_APIS},
+            {"query_name": "system.ai.kimi-k3", "api_types": ["anthropic/v1/messages"]},
+            {"query_name": "system.ai.gpt-oss-20b", "api_types": ["codex/v1/responses"]},
+            {"query_name": "system.ai.qwen35-122b-a10b", "api_types": _MLFLOW_APIS},
+            {"query_name": "system.ai.new-chat", "api_types": ["openai/v1/responses"]},
+            {"query_name": "system.ai.glm-rerank", "api_types": _MLFLOW_APIS},
+            {"query_name": "system.ai.gpt-vector", "api_types": ["mlflow/v1/embeddings"]},
+            {"query_name": "system.ai.claude-opus-vector", "api_types": ["mlflow/v1/embeddings"]},
+            {
+                "query_name": "system.ai.gpt-6",
+                "api_types": _RESPONSES_APIS,
+                "capabilities": {"function_calling": False},
+            },
+        ]
+
+        def fake_get(url, token, **kwargs):
+            if "/ai-gateway/v1/models" in url:
+                return {"data": models}, None
+            if token == "scoped":
+                return None, "HTTP 403 Forbidden: Invalid scope, required scopes: unity-catalog"
+            return {
+                "model_services": [_listed_service("system.ai.gemini-3-flash", _MLFLOW_APIS)]
+            }, None
+
+        monkeypatch.setattr(db_mod, "_http_get_json", fake_get)
+
+        assert db_mod.discover_model_services(WS, "scoped") == (
+            {"opus": "system.ai.claude-opus-5"},
+            ["system.ai.gpt-5", "system.ai.new-chat"],
+            ["system.ai.gemini-3-flash"],
+            ["system.ai.gpt-oss-20b", "system.ai.kimi-k3", "system.ai.qwen35-122b-a10b"],
+            None,
+        )
+        assert db_mod.discover_claude_models_unbucketed(WS, "scoped") == (
+            ["system.ai.claude-opus-5"],
+            None,
+        )
+        # The same model with explicit UC metadata keeps the listed route.
+        assert db_mod.discover_model_services(WS, "full") == (
+            {},
+            [],
+            [],
+            ["system.ai.gemini-3-flash"],
+            None,
+        )
 
     def test_services_without_api_types_fall_back_to_names(self, monkeypatch):
         _claude, codex, gemini, oss, _reason = self._discover(

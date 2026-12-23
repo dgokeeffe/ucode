@@ -15,6 +15,11 @@ The same routing jobs run a personal opt-in journey: the workspace leaves routin
 hooks and trust record unchanged. `test_ug_codex_desktop_personal_hook_trust.py` checks the same
 trust contract without Desktop in the Linux managed-smart lane.
 
+Pi's [local tests](../README.md) run native Pi against a loopback server to check
+request headers and prompt-cache settings. For workspace inference, see
+`TestPiLaunch` in `../test_e2e.py`. Its Claude, Codex and Gemini model lists do
+not exercise the full MLflow inventory or verify cache hits.
+
 The Smart Router debug preview has [native component coverage](../README.md).
 No automated live integration test covers this preview. Native live acceptance
 must verify answers and follow-ups, cancellation before capture and during inference,

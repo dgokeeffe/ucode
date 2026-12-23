@@ -1028,11 +1028,8 @@ def configure_shared_state(
                 _, ws_models, _, _, _ = model_services_discovery.result()
             web_search_model = _select_web_search_model(ws_models, workspace, token)
     else:
-        # UC-first, best-effort: one UC model-services call yields all families
-        # as `system.ai.<model-name>` ids, bucketed by name. If a family comes
-        # back empty (workspace without UC model-services, or the listing
-        # failed), fall back to the per-family Unity Gateway listing for that
-        # family only.
+        # Discovery groups the UC listing (or gateway fallback) by API and family.
+        # Query a family's own listing only when discovery returned no models for it.
         assert model_services_discovery is not None
         with spinner("Fetching available models..."):
             ms_claude, ms_codex, ms_gemini, ms_oss, ms_reason = model_services_discovery.result()
@@ -2251,7 +2248,7 @@ def _live_status_model_state(state: dict, tools: set[str]) -> tuple[dict, str]:
     workspace = state.get("workspace")
     if not workspace or not tools:
         return state, "cached"
-    profile = state.get("profile")
+    profile = state_cli_profile(state)
     if not profile and not external_bearer_configured():
         print_warning("Live model discovery needs the CLI profile saved by ug configure.")
         return state, "cached"
@@ -2313,7 +2310,7 @@ def _live_status_managed_state(state: dict, cached: dict | None) -> tuple[dict |
     workspace = state.get("workspace")
     if not workspace:
         return cached, "cached"
-    profile = state.get("profile")
+    profile = state_cli_profile(state)
     if not profile and not external_bearer_configured():
         print_warning("Live managed configuration needs the CLI profile saved by ug configure.")
         return cached, "cached"
@@ -2359,7 +2356,7 @@ def status() -> int:
     )
 
     provider_rows = [("Workspace URL", workspace or "not configured")]
-    profile = state.get("profile")
+    profile = state_cli_profile(state)
     if profile:
         provider_rows.append(("CLI profile", profile))
     provider_rows.append(

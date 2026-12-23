@@ -51,8 +51,11 @@ from ucode.constants import (
     AGENT_COPILOT,
     AGENT_VSCODE,
     API_ANTHROPIC_MESSAGES,
+    API_CODEX_RESPONSES,
     API_GEMINI_GENERATE_CONTENT,
     API_MLFLOW_CHAT_COMPLETIONS,
+    API_MLFLOW_RESPONSES,
+    API_OPENAI_CHAT_COMPLETIONS,
     API_OPENAI_RESPONSES,
     MODEL_PROVIDER_SERVICE_HEADER,
     MODEL_SERVICE_PARENT_SCHEMA_HEADER,
@@ -3032,16 +3035,18 @@ def oss_model_token_limits(model_id: str) -> dict[str, int]:
 
 @dataclass(frozen=True)
 class ModelServiceEntry:
-    """One Unity Catalog model service, the API types it advertises and whether it calls tools.
+    """One model service, the API types it advertises and whether it calls tools.
 
     Discovery buckets a model by the API family it lists (Responses, Gemini or MLflow chat); within
     a family the routes are advisory, since the gateway serves some models on routes they don't
     list (Grok lists only ``openai/v1/responses`` and also answers on ``codex/v1/responses``).
-    ``function_calling`` is None when the service doesn't say."""
+    ``function_calling`` is None when the service doesn't say. The gateway fallback uses a
+    separate registry that can omit even the primary route of a known family."""
 
     id: str
     api_types: tuple[str, ...] = ()
     function_calling: bool | None = None
+    from_gateway: bool = False
 
 
 def _model_service_api_types(service: dict, field: str = "supported_api_types") -> tuple[str, ...]:
@@ -3447,7 +3452,10 @@ def _fetch_gateway_model_entries(
         model_id = model_id.strip()
         if model_id.startswith(_MODEL_SERVICE_REQUIRED_PREFIX) and model_id not in entries:
             entries[model_id] = ModelServiceEntry(
-                model_id, _model_service_api_types(model, "api_types")
+                model_id,
+                _model_service_api_types(model, "api_types"),
+                _model_service_function_calling(model),
+                from_gateway=True,
             )
     if not entries:
         return [], "Unity Gateway model listing returned no models"
@@ -3543,7 +3551,7 @@ def is_claude_service_id(model_id: str) -> bool:
 
 def is_claude_chat_entry(entry: ModelServiceEntry) -> bool:
     """Whether ``entry`` is a Claude chat service that can call tools."""
-    return entry.function_calling is not False and is_claude_service_id(entry.id)
+    return _supports_tool_chat(entry) and is_claude_service_id(entry.id)
 
 
 def claude_ids_from_entries(entries: Iterable[ModelServiceEntry]) -> list[str]:
@@ -3560,18 +3568,40 @@ def _is_non_chat_model_name(model_id: str) -> bool:
     return any(bad in canonical_model_name(model_id) for bad in _NON_CHAT_MODEL_SUBSTRINGS)
 
 
+_CHAT_API_TYPES = frozenset(
+    {
+        API_ANTHROPIC_MESSAGES,
+        API_CODEX_RESPONSES,
+        API_GEMINI_GENERATE_CONTENT,
+        API_MLFLOW_CHAT_COMPLETIONS,
+        API_MLFLOW_RESPONSES,
+        API_OPENAI_CHAT_COMPLETIONS,
+        API_OPENAI_RESPONSES,
+    }
+)
+
+
+def _supports_tool_chat(entry: ModelServiceEntry) -> bool:
+    """Exclude services that disable tool calling or list only non-chat APIs."""
+    return entry.function_calling is not False and (
+        not entry.api_types or not _CHAT_API_TYPES.isdisjoint(entry.api_types)
+    )
+
+
 def _declares_api(entry: ModelServiceEntry, api_type: str, *, name_fallback: bool) -> bool:
-    """Whether ``entry`` serves ``api_type``: its listed API types decide, else its name."""
-    return api_type in entry.api_types if entry.api_types else name_fallback
+    """Prefer UC's declarations. The gateway registry can omit a known family's route."""
+    if not entry.api_types or (entry.from_gateway and classify_model_family(entry.id)):
+        return name_fallback
+    return api_type in entry.api_types
 
 
 def _is_oss_chat_entry(entry: ModelServiceEntry) -> bool:
-    """An MLflow chat model, else (no API types listed) a known OSS family.
-
-    gpt-oss lists only MLflow routes, so it lands here rather than in the Responses bucket."""
-    if not entry.api_types:
-        return is_oss_family_model(entry.id) or is_gpt_oss_model(entry.id)
-    return API_MLFLOW_CHAT_COMPLETIONS in entry.api_types
+    """An MLflow chat model, including gpt-oss even though its name starts with gpt-."""
+    return _declares_api(
+        entry,
+        API_MLFLOW_CHAT_COMPLETIONS,
+        name_fallback=is_oss_family_model(entry.id) or is_gpt_oss_model(entry.id),
+    )
 
 
 @metrics.timed(
@@ -3595,8 +3625,9 @@ def discover_model_services(
       gpt-oss, Qwen, Llama and Gemma. Only Pi serves the ones outside ``_OSS_MODEL_FAMILIES``.
 
     A service that lists no API types is bucketed by name (``gpt-``/``grok-``, ``gemini-``, the OSS
-    families and gpt-oss), as before the listing carried them. ``reason`` is None on success, else
-    explains why nothing was found.
+    families and gpt-oss). The gateway fallback also keeps those families on their usual routes
+    when its chat API list is incomplete. Unfamiliar models use their advertised routes.
+    ``reason`` is None on success, else explains why nothing was found.
     """
     metrics.annotate(cache_hit=(workspace, token) in _MODEL_SERVICES_CACHE)
     entries, reason = list_model_service_entries(workspace, token)
@@ -3608,7 +3639,7 @@ def discover_model_services(
     usable = [
         entry
         for entry in entries
-        if entry.function_calling is not False and not _is_non_chat_model_name(entry.id)
+        if _supports_tool_chat(entry) and not _is_non_chat_model_name(entry.id)
     ]
 
     claude_models = _newest_claude_model_per_family([entry.id for entry in usable])

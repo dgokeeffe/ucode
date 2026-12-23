@@ -124,14 +124,19 @@ v1 with no Databricks models when ug installs that allow-list, and the launch sa
 ignores `provider.*.whitelist`). Under `--user` or `UG_SKIP_OS_SETTINGS` ug installs no allow-list,
 so the developer's own models remain available.
 
-`ug pi` launches Pi with `PI_CACHE_RETENTION=long` unless you set it, so GPT models ask
-for 24-hour prompt-cache retention and Claude models write 1-hour cache entries instead of
-5-minute ones. Anthropic prices a 1-hour cache write at twice the base input price, against
-1.25 times for a 5-minute write: Claude's cache survives idle gaps of up to an hour, but each
-write costs more. gpt-oss and the other models on Pi's MLflow provider keep the short default,
-because the gateway rejects the retention field for them. Run `PI_CACHE_RETENTION=short ug pi` to keep Pi's default. Pi's Claude
-requests also carry a session-affinity header, a hint meant to keep a conversation on one
-Unity Gateway destination when traffic splitting is configured.
+Run `ug pi` and use `/model` in Pi to see the models available to you. Pi lists
+Claude versions from 4.5 onward and uses the gateway's reported Claude context
+and output limits when available. It serves gpt-oss and other supported open models
+through `databricks-mlflow`. If Pi has a Gemini provider, ug turns off inherited
+Vertex AI and Enterprise switches for Pi and its child processes.
+
+By default, `ug pi` sets `PI_CACHE_RETENTION=long`. GPT requests 24-hour prompt
+caching and Claude requests one hour. Anthropic charges twice the base input price
+for a one-hour cache write and 1.25 times for a five-minute write.
+Run `PI_CACHE_RETENTION=short ug pi` to keep Pi's shorter default. MLflow models
+always omit the retention field because the gateway rejects it. Claude requests
+also carry a session-affinity header to help the gateway keep a conversation on
+one destination when traffic splitting is configured.
 
 Use `ug opencode --model system.ai.glm-5-3` (or `-m`) to select a configured
 model for one launch. OpenCode's `provider/model` form is also accepted.

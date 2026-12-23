@@ -82,6 +82,9 @@ def _jwt(expires_at: float) -> str:
 def no_state_writes(monkeypatch):
     """Prevent any test from writing to the real state file on disk."""
     for target in (
+        # A workspace switch can import Desktop routing lazily. Bind and patch its
+        # local save_state before replacing the original in ucode.state.
+        "ucode.agents.desktop.codex_routing.save_state",
         "ucode.state.save_state",
         "ucode.cli.save_state",
         "ucode.agents.save_state",
@@ -4812,27 +4815,32 @@ class TestStatusLiveModels:
         legacy_gemini.assert_not_called()
         save.assert_not_called()
 
-    def test_refreshes_pi_claude_versions_from_the_live_listing(self):
-        state = {
-            **MINIMAL_STATE,
-            "profile": "explicit-profile",
-            "all_claude_models": ["system.ai.claude-opus-4-8"],
-        }
-        listing = [
-            db_mod.ModelServiceEntry("system.ai.claude-opus-5-5"),
-            db_mod.ModelServiceEntry("system.ai.claude-sonnet-5"),
-            db_mod.ModelServiceEntry("system.ai.gpt-5-5"),
-        ]
-        with (
-            patch("ucode.cli.get_databricks_token", return_value="token"),
-            patch(
-                "ucode.cli.discover_model_services",
-                return_value=({"opus": "system.ai.claude-opus-5-5"}, ["c"], ["g"], [], None),
-            ),
-            patch("ucode.cli.cached_model_service_entries", return_value=listing),
-        ):
-            live, _ = cli_mod._live_status_model_state(state, {"pi"})
+    def test_refreshes_pi_claude_versions_from_the_live_listing(self, monkeypatch):
+        state = custom_oauth_launch_state(
+            MINIMAL_STATE["workspace"],
+            profile="previous-profile",
+            all_claude_models=["system.ai.claude-opus-4-8"],
+        )
 
+        def listing(url, credential):
+            models = ["system.ai.gpt-5-5", "system.ai.gemini-3-1-pro"]
+            if credential == "current":
+                models.extend(["system.ai.claude-opus-5-5", "system.ai.claude-sonnet-5"])
+            else:
+                models.append("system.ai.claude-opus-4-8")
+            return {"model_services": [{"name": name} for name in models]}, None
+
+        monkeypatch.setattr(db_mod, "_get_model_services_page", listing)
+        monkeypatch.setattr(
+            cli_mod,
+            "get_databricks_token",
+            lambda ws, profile: "current" if profile == CUSTOM_OAUTH_PROFILE else "previous",
+        )
+        # The same workspace can already have a listing from a different login.
+        db_mod.list_model_service_entries(state["workspace"], "previous")
+        live, freshness = cli_mod._live_status_model_state(state, {"pi"})
+
+        assert freshness == "live"
         assert live["all_claude_models"] == [
             "system.ai.claude-opus-5-5",
             "system.ai.claude-sonnet-5",
@@ -4849,8 +4857,13 @@ class TestStatusLiveModels:
 
 
 class TestStatusLiveManagedConfig:
-    def test_refreshes_with_saved_profile_without_persisting(self):
+    @pytest.mark.parametrize("use_custom_oauth", [False, True])
+    def test_refreshes_with_saved_profile_without_persisting(self, use_custom_oauth):
         state = {**MINIMAL_STATE, "profile": "explicit-profile"}
+        if use_custom_oauth:
+            state = custom_oauth_launch_state(
+                MINIMAL_STATE["workspace"], profile="previous-profile"
+            )
         raw = {"enabled_agents": []}
         normalized = {"enabled_agents": {"codex": {}}}
         with (
@@ -4863,7 +4876,8 @@ class TestStatusLiveManagedConfig:
 
         assert managed == normalized
         assert freshness == "live"
-        get_token.assert_called_once_with("https://example.databricks.com", "explicit-profile")
+        expected_profile = CUSTOM_OAUTH_PROFILE if use_custom_oauth else "explicit-profile"
+        get_token.assert_called_once_with("https://example.databricks.com", expected_profile)
         fetch.assert_called_once_with("https://example.databricks.com", "token")
         normalize.assert_called_once_with(raw)
         save.assert_not_called()
