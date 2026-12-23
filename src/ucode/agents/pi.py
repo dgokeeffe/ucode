@@ -29,9 +29,8 @@ provider that serves them.
 
 Gateway model ids are not in Pi's built-in catalog, so a bare `{"id": ...}`
 entry gets Pi's custom-model defaults: no thinking, text-only input, a 128K
-context and 16K output. Each entry therefore declares its limits, image input,
-reasoning and a `thinkingLevelMap` of the levels the model accepts. Claude
-limits are `claude_token_limits`, the name-based limits Copilot also uses.
+context and 16K output. Entries declare their limits and supported capabilities.
+For reasoning models, `thinkingLevelMap` limits the levels Pi can offer.
 
 The OSS models discovery finds (GLM, Kimi, DeepSeek) and gpt-oss go to
 `databricks-mlflow`. gpt-oss is bucketed with the GPT models by name, but its
@@ -128,7 +127,7 @@ _MIN_CLAUDE_VERSION = (4, 5)
 
 
 def _serves_claude_model(model_id: str) -> bool:
-    # A Claude id without a version (a custom endpoint name) is assumed current.
+    # A custom endpoint with no version remains available, with no assumed thinking support.
     parsed = claude_version(model_id)
     return parsed is None or parsed[1] >= _MIN_CLAUDE_VERSION
 
@@ -233,24 +232,26 @@ def _claude_ids(claude_models: dict[str, str], claude_model_ids: list[str] | Non
 
 
 def _claude_thinking_level_map(model_id: str) -> ThinkingLevelMap | None:
-    """Levels for Claude models that need adaptive thinking, else None (budget thinking).
+    """Adaptive levels, an empty map for budget thinking, or None for unknown capabilities.
 
     Follows the Databricks reasoning-models doc, then Pi's catalog for undocumented models.
     Opus/Sonnet 4.6+, Fable 5+ and Haiku 5.5+ take adaptive thinking (Haiku 5.5 rejects budget
-    thinking with HTTP 400). Opus/Sonnet 5.5 and Fable can't turn thinking off; Opus/Sonnet 5.5
-    and Haiku 5.5 have no `minimal`. The gateway accepts `xhigh` and `max` for Haiku 5.5 and
-    Fable 5.2 (checked on Pi 1.10.0).
+    thinking with HTTP 400). Opus/Sonnet 5.5 and Fable can't turn thinking off. Opus/Sonnet 5.5
+    and Haiku 5.5 have no `minimal`. Later releases inherit these restrictions. The gateway
+    accepts `xhigh` and `max` for Haiku 5.5 and Fable 5.2 (checked on Pi 1.10.0).
     """
     parsed = claude_version(model_id)
     if parsed is None:
         return None
     family, version = parsed
+    if family in ("opus", "sonnet", "haiku") and version == (4, 5):
+        return {}
     if family in ("opus", "sonnet") and version >= (4, 6):
-        xhigh = {(4, 7), (4, 8), (5, 0), (5, 5)} if family == "opus" else {(5, 0), (5, 5)}
+        xhigh_since = (4, 7) if family == "opus" else (5, 0)
         level_map: ThinkingLevelMap = {"max": "max"}
-        if version in xhigh:
+        if version >= xhigh_since:
             level_map["xhigh"] = "xhigh"
-        if version == (5, 5):
+        if version >= (5, 5):
             level_map.update(off=None, minimal=None)
         return level_map
     if family == "fable" and version >= (5, 0):
@@ -284,14 +285,16 @@ def _claude_model_entry(model_id: str, listed_limits: dict[str, tuple[int, int]]
     context, output = listed_limits.get(model_id) or _claude_token_limits(model_id)
     entry: dict = {
         "id": model_id,
-        "reasoning": True,
         "input": ["text", "image"],
         "inputLimits": _IMAGE_INPUT_LIMITS,
         "contextWindow": context,
         "maxTokens": output,
     }
     level_map = _claude_thinking_level_map(model_id)
-    if level_map is not None:
+    if level_map is None:
+        return entry
+    entry["reasoning"] = True
+    if level_map:
         # No `supportsMidConvoEffort`, which Pi's own catalog sets for the Claude 5.5 models,
         # Opus 5 and Fable 5.1/5.2 on the direct Anthropic route. With it Pi sends per-message
         # effort and `thinking.block_binding: drop_block`, and the gateway rejects both with HTTP
@@ -412,7 +415,8 @@ _GEMINI_THINKING_LEVEL_MAPS: dict[str, ThinkingLevelMap | None] = {
     "gemini-3-flash": {"off": None},
     # The doc lists `minimal` for 3.1 Pro, but the gateway rejects it with HTTP 400.
     "gemini-3-1-pro": {"off": None, "minimal": None},
-    "gemini-2-5-pro": None,
+    # Pi's off setting sends a zero thinking budget, which 2.5 Pro rejects.
+    "gemini-2-5-pro": {"off": None},
     "gemini-2-5-flash": None,
     "gemini-2-5-flash-lite": None,
 }

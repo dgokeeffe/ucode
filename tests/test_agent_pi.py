@@ -1184,7 +1184,7 @@ class TestUnservableModels:
         assert _claude_ids_listed({"opus": model_id}) == []
 
     def test_unversioned_claude_ids_are_listed(self):
-        # A Claude id without a version (a custom endpoint name) is assumed current.
+        # An opaque endpoint name alone doesn't establish that the model is too old.
         assert _claude_ids_listed({"opus": "test-claude-model"}) == ["test-claude-model"]
 
 
@@ -1377,7 +1377,8 @@ _DOCUMENTED_LEVELS = {
     "gemini-3-flash": {k: v for k, v in _BUDGET.items() if k != "off"},
     # The doc lists minimal for 3.1 Pro, but the gateway rejects it.
     "gemini-3-1-pro": _NO_OFF_NO_MINIMAL,
-    "gemini-2-5-pro": _BUDGET,
+    "gemini-2-5-pro": {k: v for k, v in _BUDGET.items() if k != "off"},
+    "gemini-2-5-flash": _BUDGET,
     # MLflow models: hybrid ones turn reasoning off with `none`; levels the doc says fall back to
     # `max` or alias another tier are hidden.
     "glm-5-2": {"off": "none", "high": "high", "max": "max"},
@@ -1586,8 +1587,7 @@ class TestModelEntries:
     def test_image_generation_gemini_models_declare_no_image_input(self, model_id):
         assert "input" not in _entry(model_id)
 
-    def test_adaptive_claude_models_force_adaptive_thinking(self):
-        assert _entry("system.ai.claude-haiku-5-5")["compat"] == {"forceAdaptiveThinking": True}
+    def test_budget_claude_models_do_not_force_adaptive_thinking(self):
         assert "compat" not in _entry("system.ai.claude-sonnet-4-5")
 
     @pytest.mark.parametrize(
@@ -1672,6 +1672,7 @@ class TestModelEntries:
     @pytest.mark.parametrize(
         ("variant", "family"),
         [
+            ("system.ai.gemini-2-5-pro-preview", "system.ai.gemini-2-5-pro"),
             ("system.ai.gemini-3-1-pro-preview", "system.ai.gemini-3-1-pro"),
             ("system.ai.gemini-4-neon-latest", "system.ai.gemini-4-neon"),
             # The longer key wins: Flash Lite is not a variant of Flash.
@@ -1704,13 +1705,27 @@ class TestModelEntries:
         )
         assert _entry("system.ai.claude-fable-5-fast")["compat"] == {"forceAdaptiveThinking": True}
 
-    def test_unversioned_claude_ids_reason_with_budget_thinking(self):
-        entry = _entry("test-claude-model")
+    @pytest.mark.parametrize("model_id", ["test-claude-model", "system.ai.claude-custom-4-5"])
+    def test_unrecognized_claude_ids_keep_limits_without_guessing_thinking(self, model_id):
+        entry = _entry(model_id)
 
-        assert entry["reasoning"] is True
+        assert entry["id"] == model_id
+        assert "reasoning" not in entry
         assert "thinkingLevelMap" not in entry
         assert "compat" not in entry
         assert (entry["contextWindow"], entry["maxTokens"]) == (200_000, 32_000)
+
+    @pytest.mark.parametrize("model_id", ["system.ai.claude-opus-5-6", "system.ai.claude-sonnet-6"])
+    def test_newer_claude_releases_keep_the_5_5_level_restrictions(self, model_id):
+        entry = _entry(model_id)
+
+        assert entry["reasoning"] is True
+        assert entry["compat"] == {"forceAdaptiveThinking": True}
+        assert _effective_levels(entry["thinkingLevelMap"]) == {
+            **_NO_OFF_NO_MINIMAL,
+            "xhigh": "xhigh",
+            "max": "max",
+        }
 
 
 class TestManagedModelEntries:
